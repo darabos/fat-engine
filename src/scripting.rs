@@ -11,6 +11,7 @@ pub enum GameCommand {
         asset_name: String,
         x: f32,
         y: f32,
+        scale: f32,
     },
     MoveTo {
         handle: u64,
@@ -53,23 +54,33 @@ impl ScriptRuntime {
         let add_bridge = Rc::clone(&bridge);
         game.set(
             "add_entity",
-            lua.create_function(move |lua, (asset_name, x, y): (String, f64, f64)| {
-                let handle = {
-                    let mut bridge = add_bridge.borrow_mut();
-                    let handle = bridge.next_handle;
-                    bridge.next_handle = bridge.next_handle.checked_add(1).ok_or_else(|| {
-                        mlua::Error::RuntimeError("entity handle space exhausted".into())
-                    })?;
-                    bridge.commands.push(GameCommand::AddEntity {
-                        handle,
-                        asset_name,
-                        x: x as f32,
-                        y: y as f32,
-                    });
-                    handle
-                };
-                make_entity_handle(lua, Rc::clone(&add_bridge), handle)
-            })?,
+            lua.create_function(
+                move |lua, (asset_name, x, y, scale): (String, f64, f64, Option<f64>)| {
+                    let scale = scale.unwrap_or(1.0);
+                    if !(scale.is_finite() && scale > 0.0) {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "add_entity scale must be a positive number, got {scale}"
+                        )));
+                    }
+                    let handle = {
+                        let mut bridge = add_bridge.borrow_mut();
+                        let handle = bridge.next_handle;
+                        bridge.next_handle =
+                            bridge.next_handle.checked_add(1).ok_or_else(|| {
+                                mlua::Error::RuntimeError("entity handle space exhausted".into())
+                            })?;
+                        bridge.commands.push(GameCommand::AddEntity {
+                            handle,
+                            asset_name,
+                            x: x as f32,
+                            y: y as f32,
+                            scale: scale as f32,
+                        });
+                        handle
+                    };
+                    make_entity_handle(lua, Rc::clone(&add_bridge), handle)
+                },
+            )?,
         )?;
 
         let camera_bridge = Rc::clone(&bridge);
@@ -262,5 +273,38 @@ mod tests {
                 GameCommand::RemoveEntity { handle: 0 }
             ]
         ));
+    }
+
+    #[test]
+    fn add_entity_takes_an_optional_scale() {
+        let source = r#"
+            function _init()
+                game.add_entity("a", 1, 2)
+                game.add_entity("b", 1, 2, 2.5)
+            end
+        "#;
+        let runtime = ScriptRuntime::new(source).expect("test Lua parses");
+        runtime.initialize().expect("_init runs");
+        let bridge = runtime.bridge.borrow();
+        let scales: Vec<f32> = bridge
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                GameCommand::AddEntity { scale, .. } => Some(*scale),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(scales, [1.0, 2.5]);
+    }
+
+    #[test]
+    fn add_entity_rejects_a_non_positive_scale() {
+        let source = r#"
+            function _init()
+                game.add_entity("a", 1, 2, 0)
+            end
+        "#;
+        let runtime = ScriptRuntime::new(source).expect("test Lua parses");
+        assert!(runtime.initialize().is_err());
     }
 }

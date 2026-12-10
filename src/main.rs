@@ -26,6 +26,7 @@ struct LogicBody {
     asset_name: String,
     position: Vec3,
     rotation: Quat,
+    scale: f32,
     active: bool,
 }
 
@@ -37,7 +38,8 @@ struct BodyAssets {
     handles: Vec<Handle<Gltf>>,
     spawned: Vec<bool>,
     by_path: HashMap<String, Handle<Gltf>>,
-    shapes: HashMap<String, SoftBodyShape>,
+    /// Prepared shapes by asset path and scale (as bits).
+    shapes: HashMap<(String, u32), SoftBodyShape>,
 }
 
 #[derive(Component)]
@@ -191,6 +193,7 @@ fn apply_script_commands(
                 asset_name,
                 x,
                 y,
+                scale,
             } => {
                 if bodies.0.iter().any(|body| body.handle == handle) {
                     warn!("Lua attempted to reuse entity handle {handle}");
@@ -211,6 +214,7 @@ fn apply_script_commands(
                     asset_name,
                     position: Vec3::new(x, 0.0, y),
                     rotation: Quat::IDENTITY,
+                    scale,
                     active: true,
                 });
                 body_assets.handles.push(asset_handle);
@@ -323,6 +327,7 @@ fn spawn_loaded_bodies(
                     );
                     continue;
                 };
+                let positions: Vec<Vec3> = positions.into_iter().map(|p| p * body.scale).collect();
                 let normals = extract_normals(source_mesh).unwrap_or_default();
                 // A private copy, so two bodies of the same asset deform independently.
                 let mut copy = source_mesh.clone();
@@ -352,7 +357,8 @@ fn spawn_loaded_bodies(
         } else {
             format!("{}.glb", body.asset_name)
         };
-        if !body_assets.shapes.contains_key(&asset_path) {
+        let shape_key = (asset_path, body.scale.to_bits());
+        if !body_assets.shapes.contains_key(&shape_key) {
             let Some(shape) = prepare_soft_body_shape(&parts) else {
                 warn!(
                     "GLB body {} could not be filled with cells",
@@ -365,7 +371,7 @@ fn spawn_loaded_bodies(
                 body.asset_name,
                 parts.len()
             );
-            body_assets.shapes.insert(asset_path.clone(), shape);
+            body_assets.shapes.insert(shape_key.clone(), shape);
         }
 
         let vertices: usize = parts.iter().map(|part| part.positions.len()).sum();
@@ -373,7 +379,7 @@ fn spawn_loaded_bodies(
         let render_meshes: Vec<Handle<Mesh>> = parts.iter().map(|part| part.mesh.clone()).collect();
         let shape = body_assets
             .shapes
-            .get(&asset_path)
+            .get(&shape_key)
             .expect("shape was prepared or already cached");
         let Some(soft_body) =
             spawn_soft_body_from_shape(&mut physics, shape, parts, body.position, body.rotation)
