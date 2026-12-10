@@ -5,8 +5,15 @@ edition = "2024"
 
 [dependencies]
 bevy = "0.16.1"
+rayon = "1.12"
 mlua = { version = "0.12.2", features = ["lua54", "vendored"] }
-rapier3d = "0.36"
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# The soft-body solver is our own code and is far too slow unoptimized.
+[profile.dev.package.fat-engine]
+opt-level = 3
+
+[dev-dependencies]
+gltf = "1.4.1"

@@ -4,21 +4,22 @@ The logic side is driven by `assets/scripts/logic.lua`. Lua's optional `_init()`
 
 On the logic side, each object has an asset name, a position and a rotation. Nothing more!
 
-On the display side, we load the 3D mesh from the `assets` directory according to the asset name and turn it into a [Rapier](https://rapier.rs/docs/user_guides/rust/soft_bodies/) soft body. All primitives of all meshes in the file are loaded, so an asset can be authored from several pieces with different materials.
+On the display side, we load the 3D mesh from the `assets` directory according to the asset name and turn it into a soft body. All primitives of all meshes in the file are loaded, so an asset can be authored from several pieces with different materials.
 
 Hold the left mouse button and drag to orbit the camera around the center of the scene view, keeping its distance fixed. Vertical dragging is limited at the top and bottom poles to avoid flipping the view. Calling `game.set_camera_view` reframes the camera and resets it to the top-down view.
 
 # Physics
 
-All physics is done by Rapier 0.36 (`rapier3d`), held in a single `PhysicsWorld` Bevy resource and stepped in `FixedUpdate`.
+Physics is our own small solver in `src/physics/`, made for one job: jelly bodies squishing into each other. It lives in the `Physics` Bevy resource and is stepped at 60 Hz in `FixedUpdate`; rendering interpolates between steps.
 
-- The primitives of an asset are merged into one mesh, which is filled with a coarse cage of tetrahedral cells by `SoftBodyBuilder::volumetric_skinned`. Only the cage is simulated; the detailed mesh rides it as a *skin*. A mesh that isn't closed falls back to a shell of cells (`MeshEnclosure::Crust`).
-- The body collides through the boundary of its cage, so contacts are as coarse as the cells. The cage is shrink-wrapped onto the mesh so it doesn't stand off it, and the contact skin is kept thin. Rapier handles gravity and all collisions.
-- Overlapping bodies use Rapier's skin-aware intersection-volume contacts. The volume contact owns its patch; redundant point contacts within the patch stand down instead of fighting it. Contacts outside the patch still work normally.
-- The logic side controls a body by setting the shape-matching target pose of its whole-body cluster (cluster 0) to the logic position and rotation. Every particle is pulled toward the rest shape at that pose, stiffly enough that gravity and collisions deform the body without moving it: the logic side owns the location and orientation, physics owns the wobble.
-- The logic anchor is critically damped so held overlaps do not continually excite it. Cell springs retain their lighter damping for deformation and wobble.
-- After each step, the skin vertices are read back and each primitive's render mesh is refreshed from its own slice of them.
+- `lattice.rs` turns an asset's merged primitives into a shared template (built once per asset): a regular lattice of cells embedding the mesh (`cells_across` cells along its longest side), collision spheres, and the trilinear skin binding of every vertex. Inside and outside come from generalized winding numbers, so meshes made of several overlapping or slightly open pieces work.
+- Only the lattice is simulated. Mesh vertices ride it by trilinear interpolation, and normals by the cofactor of the lattice's deformation gradient, so authored normals and hard edges survive deformation.
+- Collision spheres: every interior lattice node gets a sphere as large as its distance to the surface, and the surface itself is covered by small spheres tucked just inside it. Contacts therefore start at the visible surface, and deep overlaps still push the bodies apart from their cores.
+- Each substep, every cell is pulled toward a rigidly rotated copy of its rest shape (lattice shape matching), the whole body is pulled rigidly toward the logic pose, and overlapping spheres of different bodies, and the ground plane, are pushed apart. The logic side owns location and orientation; the anchor never resists deformation, only rigid displacement, so physics owns the squish and the wobble.
+- Contacts are soft: each substep removes a fraction (`contact_stiffness`) of each overlap. Stiffer contacts chatter against the cells when bodies are squeezed together for long. Pre-existing overlaps are separated no faster than `separation_speed`, so bodies spawned or moved into each other ooze apart instead of exploding.
+- Bodies in contact fall asleep together, as an island, once all of them have been still for a while, and a moving body pressing into a sleeping island wakes all of it. An idle scene costs nothing, and sleeping bodies are not re-skinned.
+- Per-body work, pair detection, contacts (in batches of pairs that share no body) and skinning run in parallel with rayon.
 
-Run `cargo test --lib physics::tests::overlapping_cages_fit_the_physics_frame_budget -- --ignored --nocapture` separately to benchmark moderate, deep, and coincident overlaps against a 60 Hz physics-step budget. This wall-clock check is excluded from normal tests.
+Tuning lives in `lattice_params()` and `solver_params()` in `src/physics.rs`. Benchmark the demo scene with `cargo run --release --example physics_bench`; `cargo run --example tune` compares solver settings on squeezed rows of trees (sag, jitter, overlap, cost).
 
 Create a demo where a few assets are loaded from `assets/animals` and placed on a plane in this engine. Let the player move one of the bodies with the arrow keys.

@@ -239,7 +239,7 @@ fn apply_script_commands(
                 body.active = false;
                 for (entity, frame, soft_body) in &entities {
                     if frame.handle == handle {
-                        physics.0.remove_soft_body(soft_body.handle);
+                        physics.0.remove(soft_body.handle);
                         commands.entity(entity).despawn();
                         break;
                     }
@@ -323,6 +323,7 @@ fn spawn_loaded_bodies(
                     );
                     continue;
                 };
+                let normals = extract_normals(source_mesh).unwrap_or_default();
                 // A private copy, so two bodies of the same asset deform independently.
                 let mut copy = source_mesh.clone();
                 if ENABLE_SLIME_SHADER {
@@ -336,6 +337,7 @@ fn spawn_loaded_bodies(
                 parts.push(SkinPart {
                     mesh: render_mesh,
                     positions,
+                    normals,
                     indices,
                 });
             }
@@ -433,6 +435,18 @@ fn spawn_loaded_bodies(
 
 fn extract_positions(mesh: &Mesh) -> Option<Vec<Vec3>> {
     match mesh.attribute(Mesh::ATTRIBUTE_POSITION)? {
+        VertexAttributeValues::Float32x3(values) => Some(
+            values
+                .iter()
+                .map(|value| Vec3::from_array(*value))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+fn extract_normals(mesh: &Mesh) -> Option<Vec<Vec3>> {
+    match mesh.attribute(Mesh::ATTRIBUTE_NORMAL)? {
         VertexAttributeValues::Float32x3(values) => Some(
             values
                 .iter()
