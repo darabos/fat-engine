@@ -30,20 +30,28 @@ pub struct SolverParams {
     pub ground: Option<f32>,
     /// How far each cell moves toward its rest shape per substep, 0..1.
     pub cell_stiffness: f32,
+    /// How much of a body's lost (or gained) volume is restored per substep, 0..1. What is
+    /// squashed in one place bulges out wherever the body is free to.
+    pub volume_stiffness: f32,
     /// How hard the body is held at the pose the logic side asks for, in Hz.
     pub anchor_frequency: f32,
     /// Damping ratio of that pull; 1 is critical.
     pub anchor_damping: f32,
     /// Decay rate of wobble relative to the body's overall motion, per second.
     pub deformation_damping: f32,
-    /// Fraction of the overlap between two bodies removed per substep, 0..1. Stiffer contacts
-    /// chatter against the cells when bodies are squeezed together for long.
+    /// Fraction of the overlap between two bodies removed per substep, 0..1. At 1, bodies
+    /// pressed together flatten against each other instead of sinking in.
     pub contact_stiffness: f32,
     pub ground_friction: f32,
     /// Overlaps that were already there are pushed apart no faster than this, in m/s. New
     /// approach is always stopped in full.
     pub separation_speed: f32,
-    /// Bodies slower than this for `sleep_time` seconds stop being simulated.
+    /// How far contacts may push any part of a body from where the undeformed body would have
+    /// it, relative to the body's size. Squeezes that would need more, like two bodies put in
+    /// the same place, leave the bodies overlapping instead of stretching them without end.
+    pub max_deformation: f32,
+    /// Bodies whose nodes move slower than this (root mean square) for `sleep_time` seconds
+    /// stop being simulated.
     pub sleep_speed: f32,
     pub sleep_time: f32,
     /// A sleeping body wakes when pressed deeper than this, in cells...
@@ -58,13 +66,15 @@ impl Default for SolverParams {
             substeps: 4,
             gravity: Vec3A::new(0.0, -9.81, 0.0),
             ground: None,
-            cell_stiffness: 0.3,
+            cell_stiffness: 0.1,
+            volume_stiffness: 1.0,
             anchor_frequency: 4.0,
             anchor_damping: 1.0,
             deformation_damping: 2.0,
-            contact_stiffness: 0.1,
+            contact_stiffness: 1.0,
             ground_friction: 0.5,
             separation_speed: 1.0,
+            max_deformation: 0.6,
             sleep_speed: 0.05,
             sleep_time: 0.5,
             wake_depth: 0.05,
@@ -78,6 +88,10 @@ struct Body {
     /// Start of this body's nodes in the shared arrays.
     offset: usize,
     node_mass: f32,
+    /// The longest side of the body at rest.
+    size: f32,
+    /// Scratch: how each node moves the body's volume.
+    volume_grad: Vec<Vec3A>,
     cell_rot: Vec<Quat>,
     fit_rot: Quat,
     target_pos: Vec3A,
@@ -195,7 +209,13 @@ impl SoftWorld {
             self.delta.push(Vec3A::ZERO);
         }
         let h = shape.h;
+        let (lo, hi) = shape
+            .rest
+            .iter()
+            .fold((Vec3A::MAX, Vec3A::MIN), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
         let mut body = Body {
+            size: (hi - lo).max_element(),
+            volume_grad: vec![Vec3A::ZERO; shape.rest.len()],
             cell_rot: vec![rotation; shape.cells.len()],
             fit_rot: rotation,
             target_pos: pos,
@@ -406,11 +426,20 @@ impl SoftWorld {
                     view.x_substep[i] = view.x[i];
                     view.x[i] += view.v[i] * hs;
                 }
-                solve_cells(view.body, view.x, view.delta, p.cell_stiffness);
+                solve_cells(
+                    view.body,
+                    view.x,
+                    view.delta,
+                    p.cell_stiffness,
+                    p.volume_stiffness,
+                );
                 solve_anchor(view.body, view.x, anchor_alpha);
             });
             let t1 = Instant::now();
             self.solve_contacts(p.separation_speed * hs);
+            self.awake_views().into_par_iter().for_each(|view| {
+                limit_deformation(view.body, view.x, p.max_deformation);
+            });
             self.solve_ground();
             let t2 = Instant::now();
             self.awake_views().into_par_iter().for_each(|view| {
@@ -437,13 +466,11 @@ impl SoftWorld {
             let body = view.body;
             body.version += 1;
             body.target_center_prev = body.target_center();
-            let max_speed = view
-                .v
-                .iter()
-                .map(|v| v.length_squared())
-                .fold(0.0, f32::max)
+            // Root mean square: a few nodes trembling where squeezed bodies meet don't count.
+            let speed = (view.v.iter().map(|v| v.length_squared()).sum::<f32>()
+                / view.v.len() as f32)
                 .sqrt();
-            if max_speed < sleep_speed {
+            if speed < sleep_speed {
                 body.still_time += dt;
             } else {
                 body.still_time = 0.0;
@@ -517,7 +544,10 @@ impl SoftWorld {
 
         let n = self.slots.len();
         let margin = |a: &Body, b: &Body| -> Option<f32> {
-            let margin = 0.1 * a.shape.h.min(b.shape.h) + (a.max_speed + b.max_speed) * dt;
+            // Contacts missed by something faster are caught the next step. A few nodes flung
+            // about mustn't turn every nearby pair of spheres into a contact.
+            let h = a.shape.h.min(b.shape.h);
+            let margin = (0.1 * h + (a.max_speed + b.max_speed) * dt).min(0.5 * h);
             let apart = (a.aabb.0 - b.aabb.1).max_element() > margin
                 || (b.aabb.0 - a.aabb.1).max_element() > margin;
             (!apart).then_some(margin)
@@ -828,7 +858,17 @@ unsafe fn solve_contact(
         return;
     }
     let dist = d2.sqrt();
-    let normal = if dist > 1e-6 { d / dist } else { c.fallback };
+    // Spheres that already passed each other, as when bodies are put down overlapping, would be
+    // pushed the wrong way and tangle the bodies. Those push apart as if mirrored back across the
+    // plane between the bodies, which agrees with the plain push where they stop crossing.
+    let along = d.dot(c.fallback);
+    let normal = if dist < 1e-6 {
+        c.fallback
+    } else if along < 0.0 {
+        (d - c.fallback * (2.0 * along)) / dist
+    } else {
+        d / dist
+    };
     let depth = c.radius - dist;
     // Undo this substep's approach, plus a little of whatever overlap was already there.
     let approach = (pa0 - pb0 - d).dot(normal).max(0.0);
@@ -1004,10 +1044,22 @@ fn extract_rotation(a: &Mat3A, q: &mut Quat, iterations: usize) {
     }
 }
 
-fn solve_cells(body: &mut Body, x: &mut [Vec3A], delta: &mut [Vec3A], stiffness: f32) {
+fn solve_cells(
+    body: &mut Body,
+    x: &mut [Vec3A],
+    delta: &mut [Vec3A],
+    stiffness: f32,
+    volume_stiffness: f32,
+) {
     let shape = &body.shape;
     let half = shape.h * 0.5;
+    // `a` below is 4h times the cell's deformation gradient.
+    let inv_volume = 1.0 / (4.0 * shape.h).powi(3);
+    let grad = &mut body.volume_grad;
     delta.fill(Vec3A::ZERO);
+    grad.fill(Vec3A::ZERO);
+    // In rest cells.
+    let mut volume = 0.0;
     for (cell, q) in shape.cells.iter().zip(&mut body.cell_rot) {
         let p = cell.map(|n| x[n as usize]);
         let mut center = Vec3A::ZERO;
@@ -1019,17 +1071,35 @@ fn solve_cells(body: &mut Body, x: &mut [Vec3A], delta: &mut [Vec3A], stiffness:
             f[2] += p[k] * SIGNS[k].z;
         }
         center *= 0.125;
-        extract_rotation(&Mat3A::from_cols(f[0], f[1], f[2]), q, 1);
+        let a = Mat3A::from_cols(f[0], f[1], f[2]);
+        extract_rotation(&a, q, 1);
         let r = Mat3A::from_quat(*q);
         let (rx, ry, rz) = (r.x_axis * half, r.y_axis * half, r.z_axis * half);
+        // The cofactor columns of `a`: how moving each corner changes the cell's volume.
+        let cof = [f[1].cross(f[2]), f[2].cross(f[0]), f[0].cross(f[1])];
+        let det = f[0].dot(cof[0]) * inv_volume;
+        volume += det;
+        // Cells crushed to under half their volume stiffen, so they don't fold inside out.
+        let stiffness = stiffness + (1.0 - stiffness) * ((0.5 - det) * 2.0).clamp(0.0, 1.0);
         for k in 0..8 {
             let s = SIGNS[k];
             let goal = center + rx * s.x + ry * s.y + rz * s.z;
-            delta[cell[k] as usize] += goal - p[k];
+            delta[cell[k] as usize] += (goal - p[k]) * stiffness;
+            grad[cell[k] as usize] += (cof[0] * s.x + cof[1] * s.y + cof[2] * s.z) * inv_volume;
         }
     }
     for ((xi, d), &inv) in x.iter_mut().zip(delta.iter()).zip(&shape.inv_cell_count) {
-        *xi += *d * (inv * stiffness);
+        *xi += *d * inv;
+    }
+    // One constraint on the volume of the whole body, solved along its gradient.
+    let rest = shape.cells.len() as f32;
+    let missing = (rest - volume).clamp(-0.2 * rest, 0.2 * rest);
+    let norm: f32 = grad.iter().map(|g| g.length_squared()).sum();
+    if volume_stiffness > 0.0 && norm > 1e-12 {
+        let lambda = volume_stiffness * missing / norm;
+        for (xi, g) in x.iter_mut().zip(grad.iter()) {
+            *xi += *g * lambda;
+        }
     }
 }
 
@@ -1050,6 +1120,22 @@ fn solve_anchor(body: &mut Body, x: &mut [Vec3A], alpha: f32) {
     let turn = Mat3A::from_quat(Quat::IDENTITY.slerp(error, alpha));
     for xi in x.iter_mut() {
         *xi = center + turn * (*xi - center) + shift;
+    }
+}
+
+/// Pulls every node back to within `max` body sizes of where the body's best rigid fit puts it.
+fn limit_deformation(body: &Body, x: &mut [Vec3A], max: f32) {
+    let shape = &body.shape;
+    let max = max * body.size;
+    let center = x.iter().copied().sum::<Vec3A>() / x.len() as f32;
+    let r = Mat3A::from_quat(body.fit_rot);
+    for (xi, rest) in x.iter_mut().zip(&shape.rest) {
+        let rigid = center + r * (*rest - shape.rest_center);
+        let d = *xi - rigid;
+        let len2 = d.length_squared();
+        if len2 > max * max {
+            *xi = rigid + d * (max / len2.sqrt());
+        }
     }
 }
 

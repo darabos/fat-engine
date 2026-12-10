@@ -301,3 +301,50 @@ fn removing_a_body_keeps_the_others_intact() {
     simulate(&mut physics, &bodies, 10);
 }
 
+
+fn volume(p: &[Vec3], indices: &[u32]) -> f32 {
+    indices
+        .chunks_exact(3)
+        .map(|t| p[t[0] as usize].dot(p[t[1] as usize].cross(p[t[2] as usize])) / 6.0)
+        .sum()
+}
+
+#[test]
+fn squeezed_bodies_flatten_and_keep_their_volume() {
+    // The cubes overlap by a fifth of their width.
+    let (mut physics, bodies) = pressed_cubes(0.4);
+    simulate(&mut physics, &bodies, 300);
+    let rest = cube();
+    let rest_volume = volume(&rest.positions, &rest.indices);
+    for body in &bodies {
+        let ratio = volume(&skin(&physics, body), &rest.indices) / rest_volume;
+        assert!(ratio > 0.95, "the squeezed cube kept only {ratio} of its volume");
+    }
+    let face = |p: &&Vec3| (p.y - 0.5).abs() < 0.3 && p.z.abs() < 0.3;
+    let right_of_left = skin(&physics, &bodies[0]).iter().filter(face).map(|p| p.x).fold(f32::MIN, f32::max);
+    let left_of_right = skin(&physics, &bodies[1]).iter().filter(face).map(|p| p.x).fold(f32::MAX, f32::min);
+    let overlap = right_of_left - left_of_right;
+    assert!(overlap < 0.03, "the surfaces still overlap by {overlap}");
+}
+
+#[test]
+fn bodies_put_down_overlapping_untangle_and_fall_asleep() {
+    let mut physics = grounded();
+    let shape = prepare_soft_body_shape(&[cube()]).expect("the cube fills with cells");
+    let bodies: Vec<SoftBody> = (0..3)
+        .map(|i| {
+            spawn_soft_body_from_shape(
+                &mut physics,
+                &shape,
+                vec![cube()],
+                Vec3::new(0.8 * i as f32, 0.0, 0.0),
+                Quat::IDENTITY,
+            )
+            .expect("the cube spawns")
+        })
+        .collect();
+    simulate(&mut physics, &bodies, 360);
+    for body in &bodies {
+        assert!(physics.0.is_sleeping(body.handle), "the squeezed row never came to rest");
+    }
+}

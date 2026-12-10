@@ -8,7 +8,7 @@
 use bevy::prelude::*;
 use fat_engine::physics::solver::SkinScratch;
 use fat_engine::physics::{
-    PHYSICS_HZ, Physics, SkinPart, SoftBody, prepare_soft_body_shape, spawn_soft_body_from_shape,
+    PHYSICS_HZ, Physics, SkinPart, SoftBody, spawn_soft_body_from_shape,
 };
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -75,8 +75,20 @@ impl Stats {
 fn main() {
     let mut shapes = HashMap::new();
     let mut parts_of = HashMap::new();
-    for name in ["tree", "pumpkin", "beholder", "squish1"] {
-        let parts = load_parts(name);
+    // The scales `logic.lua` uses.
+    for (name, scale) in [
+        ("tree", 1.0),
+        ("tree", 1.5),
+        ("pumpkin", 1.2),
+        ("beholder", 1.2),
+        ("squish1", 1.5),
+    ] {
+        let mut parts = load_parts(name);
+        for part in &mut parts {
+            for p in &mut part.positions {
+                *p *= scale;
+            }
+        }
         let start = Instant::now();
         let mut lattice = fat_engine::physics::lattice_params();
         if let Some(cells) = std::env::var("CELLS").ok().and_then(|s| s.parse().ok()) {
@@ -89,15 +101,15 @@ fn main() {
             .expect("lattice builds");
         let s = &shape.0;
         println!(
-            "{name:>9}: built in {:>4.0} ms, {} vertices, {} nodes, {} cells, {} spheres",
+            "{name:>9} x{scale}: built in {:>4.0} ms, {} vertices, {} nodes, {} cells, {} spheres",
             start.elapsed().as_secs_f64() * 1000.0,
             s.skin.len(),
             s.rest.len(),
             s.cells.len(),
             s.colliders.len(),
         );
-        shapes.insert(name, shape);
-        parts_of.insert(name, parts);
+        shapes.insert((name, scale.to_bits()), shape);
+        parts_of.insert((name, scale.to_bits()), parts);
     }
 
     let mut physics = Physics::default();
@@ -112,9 +124,16 @@ fn main() {
     if let Some(v) = env("CONTACT") {
         physics.0.params.contact_stiffness = v;
     }
+    if let Some(v) = env("VOLUME") {
+        physics.0.params.volume_stiffness = v;
+    }
+    if let Some(v) = env("MAXDEF") {
+        physics.0.params.max_deformation = v;
+    }
     let mut bodies: Vec<SoftBody> = Vec::new();
-    let mut spawn = |physics: &mut Physics, name: &str, x: f32, y: f32| {
-        let parts = parts_of[name]
+    let mut spawn = |physics: &mut Physics, name: &'static str, scale: f32, x: f32, y: f32| {
+        let key = (name, f32::to_bits(scale));
+        let parts = parts_of[&key]
             .iter()
             .map(|p| SkinPart {
                 mesh: Handle::default(),
@@ -125,7 +144,7 @@ fn main() {
             .collect();
         let body = spawn_soft_body_from_shape(
             physics,
-            &shapes[name],
+            &shapes[&key],
             parts,
             Vec3::new(x, 0.0, y),
             Quat::IDENTITY,
@@ -136,17 +155,17 @@ fn main() {
     const SIZE: i32 = 10;
     for i in 1..SIZE - 1 {
         let (i, end) = (i as f32, (SIZE - 1) as f32);
-        spawn(&mut physics, "tree", i, 0.0);
-        spawn(&mut physics, "tree", i, end);
-        spawn(&mut physics, "tree", 0.0, i);
-        spawn(&mut physics, "tree", end, i);
+        spawn(&mut physics, "tree", 1.5, i, 0.0);
+        spawn(&mut physics, "tree", 1.0, i, end);
+        spawn(&mut physics, "tree", 1.0, 0.0, i);
+        spawn(&mut physics, "tree", 1.0, end, i);
     }
     for i in 3..SIZE - 1 {
         let name = if i % 2 == 0 { "pumpkin" } else { "beholder" };
-        spawn(&mut physics, name, i as f32, i as f32);
+        spawn(&mut physics, name, 1.2, i as f32, i as f32);
     }
-    spawn(&mut physics, "tree", 5.0, 3.0);
-    spawn(&mut physics, "squish1", 1.0, 1.0);
+    spawn(&mut physics, "tree", 1.0, 5.0, 3.0);
+    spawn(&mut physics, "squish1", 1.5, 1.0, 1.0);
     let player = bodies.len() - 1;
     println!("{} bodies", bodies.len());
 
