@@ -151,7 +151,7 @@ pub fn spawn_soft_body(
     spawn_soft_body_from_shape(physics, &shape, parts, position, rotation)
 }
 
-fn step_physics(time: Res<Time<Fixed>>, mut physics: ResMut<Physics>, bodies: Query<&SoftBody>) {
+pub fn step_physics(time: Res<Time<Fixed>>, mut physics: ResMut<Physics>, bodies: Query<&SoftBody>) {
     let world = &mut physics.0;
     for body in &bodies {
         world.set_target(body.handle, body.position, body.rotation);

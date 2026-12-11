@@ -11,6 +11,7 @@ use fat_engine::physics::{
     spawn_soft_body_from_shape,
 };
 use fat_engine::scripting::{GameCommand, ScriptRuntime};
+use fat_engine::sound::ContactSoundPlugin;
 use fat_engine::slime::{
     ATTRIBUTE_REST_POSITION, BACK_FACE_LAYER, SlimeAssets, SlimeCamera, SlimeMaterial,
     SlimeMaterials, SlimePlugin,
@@ -62,7 +63,7 @@ fn main() {
             FrameTimeDiagnosticsPlugin::default(),
             LogDiagnosticsPlugin::default(),
         ))
-        .add_plugins((SoftBodyPlugin, SlimePlugin))
+        .add_plugins((SoftBodyPlugin, SlimePlugin, ContactSoundPlugin))
         .insert_resource(GameBodies::default())
         .insert_resource(BodyAssets::default())
         .insert_resource(CameraView::default())

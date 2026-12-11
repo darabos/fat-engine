@@ -136,6 +136,35 @@ struct Contact {
     fallback: Vec3A,
 }
 
+/// One pair of bodies with contacts this step.
+struct Pair {
+    a: u32,
+    b: u32,
+    contacts: std::ops::Range<usize>,
+    /// How fast the pair's closest spheres were approaching when the step began.
+    approach: f32,
+}
+
+/// What a pair of touching bodies did in the last step, for sound effects and the like.
+#[derive(Clone, Copy, Debug)]
+pub struct ContactReport {
+    pub a: BodyHandle,
+    pub b: BodyHandle,
+    /// Where they touch, averaged over the contacts weighted by how hard each pushes.
+    pub point: Vec3,
+    /// How hard they push each other apart, in weights of the lighter body.
+    pub press: f32,
+    /// How fast the touching surfaces slide past each other.
+    pub slide_speed: f32,
+    /// How fast they were approaching, when they just started touching; otherwise zero.
+    pub impact_speed: f32,
+    /// False while a body is new: bodies put down overlapping push apart in their first
+    /// moments, which is no impact or sliding to speak of.
+    pub settled: bool,
+    /// The mass of the lighter body.
+    pub mass: f32,
+}
+
 #[derive(Clone, Copy)]
 struct GroundContact {
     start: u32,
@@ -176,8 +205,14 @@ pub struct SoftWorld {
     x_render: Vec<Vec3A>,
     delta: Vec<Vec3A>,
     contacts: Vec<Contact>,
-    /// Ranges of `contacts`, one per pair of bodies, in batches that share no body.
-    batches: Vec<Vec<std::ops::Range<usize>>>,
+    pairs: Vec<Pair>,
+    /// Indices of `pairs`, in batches that share no body.
+    batches: Vec<Vec<u32>>,
+    /// What each contact pushed this step, in mass times distance.
+    contact_push: Vec<f32>,
+    /// The pairs that touched last step, as sorted slot indices.
+    was_touching: Vec<(u32, u32)>,
+    reports: Vec<ContactReport>,
     ground_contacts: Vec<GroundContact>,
     /// Ranges of `ground_contacts`, one per body.
     ground_ranges: Vec<std::ops::Range<usize>>,
@@ -186,6 +221,13 @@ pub struct SoftWorld {
     touching: Vec<(u32, u32)>,
     next_island: u32,
     scratch: PairScratch,
+}
+
+impl BodyHandle {
+    /// A small number unique among the bodies alive at the same time.
+    pub fn index(self) -> u32 {
+        self.index
+    }
 }
 
 impl SoftWorld {
@@ -212,7 +254,9 @@ impl SoftWorld {
         let (lo, hi) = shape
             .rest
             .iter()
-            .fold((Vec3A::MAX, Vec3A::MIN), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+            .fold((Vec3A::MAX, Vec3A::MIN), |(lo, hi), p| {
+                (lo.min(*p), hi.max(*p))
+            });
         let mut body = Body {
             size: (hi - lo).max_element(),
             volume_grad: vec![Vec3A::ZERO; shape.rest.len()],
@@ -409,6 +453,8 @@ impl SoftWorld {
         self.timings.detect += t0.elapsed().as_secs_f64();
         self.timings.contact_count += self.contacts.len();
         self.timings.ground_count += self.ground_contacts.len();
+        self.contact_push.clear();
+        self.contact_push.resize(self.contacts.len(), 0.0);
 
         let anchor_omega = p.anchor_frequency * std::f32::consts::TAU;
         let anchor_alpha = {
@@ -461,6 +507,7 @@ impl SoftWorld {
             self.timings.contacts += (t2 - t1).as_secs_f64();
         }
 
+        self.report_contacts(hs, dt);
         let sleep_speed = p.sleep_speed;
         self.awake_views().into_par_iter().for_each(|view| {
             let body = view.body;
@@ -593,23 +640,26 @@ impl SoftWorld {
             }
         }
         let slots = &self.slots;
-        let found: Vec<(usize, usize, Vec<Contact>, Vec<(u32, f32)>)> = candidates
+        let (x, v) = (&self.x, &self.v);
+        let found: Vec<(usize, usize, Vec<Contact>, Vec<(u32, f32)>, f32)> = candidates
             .par_iter()
             .map_init(PairScratch::default, |scratch, &(i, j, margin)| {
                 let (a, b) = (slots[i].as_ref().unwrap(), slots[j].as_ref().unwrap());
                 let mut contacts = Vec::new();
                 let mut influences = Vec::new();
                 scratch.overlap(a, b, margin, Some((&mut contacts, &mut influences)));
-                (i, j, contacts, influences)
+                let approach = approach_speed(&contacts, &influences, x, v);
+                (i, j, contacts, influences, approach)
             })
             .collect();
         self.contacts.clear();
         self.influences.clear();
         self.touching.clear();
         self.batches.clear();
+        self.pairs.clear();
         // Greedy coloring: a pair goes in the first batch neither of its bodies is in yet.
         let mut used: Vec<u64> = vec![0; n];
-        for (i, j, contacts, influences) in found {
+        for (i, j, contacts, influences, approach) in found {
             if contacts.is_empty() {
                 continue;
             }
@@ -630,7 +680,14 @@ impl SoftWorld {
             if self.batches.len() <= color {
                 self.batches.resize_with(color + 1, Vec::new);
             }
-            self.batches[color].push(start..self.contacts.len());
+            self.batches[color].push(self.pairs.len() as u32);
+            let range = start..self.contacts.len();
+            self.pairs.push(Pair {
+                a: i as u32,
+                b: j as u32,
+                approach,
+                contacts: range,
+            });
             if slots[i].as_ref().unwrap().awake && slots[j].as_ref().unwrap().awake {
                 self.touching.push((i as u32, j as u32));
             }
@@ -670,12 +727,19 @@ impl SoftWorld {
     fn solve_contacts(&mut self, max_separation: f32) {
         let stiffness = self.params.contact_stiffness;
         let x = SharedNodes(self.x.as_mut_ptr(), self.x.len());
+        let push = SharedPush(self.contact_push.as_mut_ptr());
         let (xs, influences, contacts) = (&self.x_substep, &self.influences, &self.contacts);
-        let solve = |range: &std::ops::Range<usize>| {
-            for c in &contacts[range.clone()] {
+        let pairs = &self.pairs;
+        let solve = |&pair: &u32| {
+            for k in pairs[pair as usize].contacts.clone() {
                 // SAFETY: the pairs of a batch share no body, so no two tasks touch the same
-                // node, and the influences only name nodes of their pair.
-                unsafe { solve_contact(c, &x, xs, influences, stiffness, max_separation) };
+                // node, and the influences only name nodes of their pair. Each contact belongs
+                // to one pair.
+                unsafe {
+                    let lambda =
+                        solve_contact(&contacts[k], &x, xs, influences, stiffness, max_separation);
+                    push.add(k, lambda);
+                }
             }
         };
         for (color, batch) in self.batches.iter().enumerate() {
@@ -701,6 +765,90 @@ impl SoftWorld {
                 unsafe { solve_ground_contact(g, &x, xs, influences, ground, friction) };
             }
         });
+    }
+
+    /// What the touching pairs of bodies did in the last step.
+    pub fn contact_reports(&self) -> &[ContactReport] {
+        &self.reports
+    }
+
+    fn report_contacts(&mut self, hs: f32, dt: f32) {
+        const SETTLING_STEPS: u64 = 30;
+        let (slots, generations, was_touching) =
+            (&self.slots, &self.generations, &self.was_touching);
+        let (contacts, influences, push, x, v) = (
+            &self.contacts,
+            &self.influences,
+            &self.contact_push,
+            &self.x,
+            &self.v,
+        );
+        let reports: Vec<ContactReport> = self
+            .pairs
+            .par_iter()
+            .filter_map(|pair| {
+                let (a, b) = (
+                    slots[pair.a as usize].as_ref()?,
+                    slots[pair.b as usize].as_ref()?,
+                );
+                let mut total = 0.0;
+                let mut point = Vec3A::ZERO;
+                let mut slide = 0.0;
+                for k in pair.contacts.clone() {
+                    if push[k] <= 0.0 {
+                        continue;
+                    }
+                    let c = &contacts[k];
+                    let (pa, va) = blend(&influences[c.a as usize..(c.a + c.a_len) as usize], x, v);
+                    let (pb, vb) = blend(&influences[c.b as usize..(c.b + c.b_len) as usize], x, v);
+                    let normal = (pa - pb).try_normalize().unwrap_or(c.fallback);
+                    let relative = va - vb;
+                    let tangential = relative - normal * relative.dot(normal);
+                    total += push[k];
+                    point += (pa + pb) * (0.5 * push[k]);
+                    slide += tangential.length() * push[k];
+                }
+                if total <= 0.0 {
+                    return None;
+                }
+                let mass = (a.node_mass * a.shape.rest.len() as f32)
+                    .min(b.node_mass * b.shape.rest.len() as f32);
+                // Each substep's push is an impulse of push / hs; over the step it is a force.
+                let force = total / (hs * dt);
+                let settled = a.version.min(b.version) >= SETTLING_STEPS;
+                let new = was_touching.binary_search(&(pair.a, pair.b)).is_err();
+                Some(ContactReport {
+                    a: BodyHandle {
+                        index: pair.a,
+                        generation: generations[pair.a as usize],
+                    },
+                    b: BodyHandle {
+                        index: pair.b,
+                        generation: generations[pair.b as usize],
+                    },
+                    point: (point / total).into(),
+                    press: force / (mass * 9.81),
+                    slide_speed: slide / total,
+                    impact_speed: if new && settled { pair.approach } else { 0.0 },
+                    settled,
+                    mass,
+                })
+            })
+            .collect();
+        let mut touching: Vec<(u32, u32)> =
+            reports.iter().map(|r| (r.a.index, r.b.index)).collect();
+        self.reports = reports;
+        // Pairs that fell asleep together still touch.
+        for &(i, j) in &self.was_touching {
+            if let (Some(a), Some(b)) = (&self.slots[i as usize], &self.slots[j as usize]) {
+                if !a.awake && !b.awake {
+                    touching.push((i, j));
+                }
+            }
+        }
+        touching.sort_unstable();
+        touching.dedup();
+        self.was_touching = touching;
     }
 
     /// Writes the skin at `alpha` of the way from the previous step to the latest one.
@@ -818,6 +966,16 @@ fn split_views<'a>(
 struct SharedNodes(*mut Vec3A, usize);
 unsafe impl Sync for SharedNodes {}
 
+struct SharedPush(*mut f32);
+unsafe impl Sync for SharedPush {}
+
+impl SharedPush {
+    #[inline]
+    unsafe fn add(&self, i: usize, d: f32) {
+        unsafe { *self.0.add(i) += d }
+    }
+}
+
 impl SharedNodes {
     #[inline]
     unsafe fn get(&self, i: u32) -> Vec3A {
@@ -839,7 +997,7 @@ unsafe fn solve_contact(
     influences: &[(u32, f32)],
     stiffness: f32,
     max_separation: f32,
-) {
+) -> f32 {
     let ia = &influences[c.a as usize..(c.a + c.a_len) as usize];
     let ib = &influences[c.b as usize..(c.b + c.b_len) as usize];
     let (mut pa, mut pa0) = (Vec3A::ZERO, Vec3A::ZERO);
@@ -855,7 +1013,7 @@ unsafe fn solve_contact(
     let d = pa - pb;
     let d2 = d.length_squared();
     if d2 >= c.radius * c.radius {
-        return;
+        return 0.0;
     }
     let dist = d2.sqrt();
     // Spheres that already passed each other, as when bodies are put down overlapping, would be
@@ -882,6 +1040,34 @@ unsafe fn solve_contact(
     for &(n, w) in ib {
         unsafe { x.add(n, push_b * w) };
     }
+    lambda
+}
+
+/// The fastest approach between the spheres of a pair's contacts.
+fn approach_speed(
+    contacts: &[Contact],
+    influences: &[(u32, f32)],
+    x: &[Vec3A],
+    v: &[Vec3A],
+) -> f32 {
+    let mut fastest = 0.0f32;
+    for c in contacts {
+        let (pa, va) = blend(&influences[c.a as usize..(c.a + c.a_len) as usize], x, v);
+        let (pb, vb) = blend(&influences[c.b as usize..(c.b + c.b_len) as usize], x, v);
+        let normal = (pa - pb).try_normalize().unwrap_or(c.fallback);
+        fastest = fastest.max((vb - va).dot(normal));
+    }
+    fastest
+}
+
+/// Position and velocity of a point riding the given nodes.
+fn blend(influences: &[(u32, f32)], x: &[Vec3A], v: &[Vec3A]) -> (Vec3A, Vec3A) {
+    let (mut p, mut u) = (Vec3A::ZERO, Vec3A::ZERO);
+    for &(n, w) in influences {
+        p += x[n as usize] * w;
+        u += v[n as usize] * w;
+    }
+    (p, u)
 }
 
 #[inline]
@@ -1032,8 +1218,8 @@ fn extract_rotation(a: &Mat3A, q: &mut Quat, iterations: usize) {
     for _ in 0..iterations {
         let r = Mat3A::from_quat(*q);
         let num = r.x_axis.cross(a.x_axis) + r.y_axis.cross(a.y_axis) + r.z_axis.cross(a.z_axis);
-        let den = (r.x_axis.dot(a.x_axis) + r.y_axis.dot(a.y_axis) + r.z_axis.dot(a.z_axis)).abs()
-            + 1e-9;
+        let den =
+            (r.x_axis.dot(a.x_axis) + r.y_axis.dot(a.y_axis) + r.z_axis.dot(a.z_axis)).abs() + 1e-9;
         let omega = num / den;
         if omega.length_squared() < 1e-12 {
             break;

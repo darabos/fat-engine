@@ -24,3 +24,21 @@ Physics is our own small solver in `src/physics/`, made for one job: jelly bodie
 Tuning lives in `lattice_params()` and `solver_params()` in `src/physics.rs`. Benchmark the demo scene with `cargo run --release --example physics_bench`; `cargo run --example tune` compares solver settings on squeezed rows of trees (sag, jitter, overlap, cost); `cargo run --release --example squish` measures how pairs and rows of assets squish (interpenetration, volume, jitter, settling, recovery) and can draw cross-sections.
 
 Create a demo where a few assets are loaded from `assets/animals` and placed on a plane in this engine. Let the player move one of the bodies with the arrow keys.
+
+# Sound
+
+Contact sounds are synthesized, not recorded (`src/sound.rs`). After each step the solver reports
+every touching pair of bodies: where they touch, how hard they press (in weights of the lighter
+body), how fast their surfaces slide past each other, and, for a pair that just started touching,
+how fast they approached. Bodies get 30 steps to settle after they are added before they make any
+sound, so things put down overlapping don't clap.
+
+- **Clap** when a pair starts touching faster than 0.5 m/s: a noise burst plus a low wobble that
+  drops in pitch. Faster is louder and brighter; heavier bodies sound lower.
+- **Squeak** while a pair slides and presses: a jittery sawtooth through a resonant filter. It
+  starts and stops at different levels so it doesn't flicker; pitch rises with sliding speed and
+  pressure. At most three squeak at once, the loudest.
+
+The tuning is in `SoundParams`. `cargo run --release --example sounds <dir>` plays scripted
+collisions through the physics and writes what the synthesizer makes of them to
+`<dir>/contact_sounds.wav`.
