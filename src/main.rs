@@ -255,6 +255,7 @@ fn apply_script_commands(
                 width,
                 height,
             } => camera_view.0 = Some((x, y, width, height)),
+            GameCommand::SetSolverParam(param) => param.apply(&mut physics.0.params),
         }
     }
 }

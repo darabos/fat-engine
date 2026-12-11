@@ -15,6 +15,8 @@ player = {
 SIZE = 10
 -- Like in PICO-8, `_init` is called on startup.
 function _init()
+    game.params.cell_stiffness = 0.1
+    game.params.deformation_damping = 20
     for i = 1, SIZE-2 do
       if i%1==0 then
         -- `game` is a global game object added to the scope by Rust.
