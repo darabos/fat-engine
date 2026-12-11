@@ -164,6 +164,7 @@ fn sync_meshes(
     physics: Res<Physics>,
     mut bodies: Query<&mut SoftBody>,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut drawn: Query<&mut Mesh3d>,
 ) {
     let alpha = time.overstep_fraction();
     let world = &physics.0;
@@ -187,14 +188,27 @@ fn sync_meshes(
             );
             body.synced = Some(world.version(body.handle));
         });
+    let mut rewritten = bevy::platform::collections::HashSet::new();
     for body in &stale {
         for slice in &body.slices {
+            rewritten.insert(slice.mesh.id());
             let Some(mesh) = meshes.get_mut(&slice.mesh) else {
                 continue;
             };
             let range = slice.start..slice.start + slice.len;
             write_attribute(mesh, Mesh::ATTRIBUTE_POSITION, &body.skin_positions[range.clone()]);
             write_attribute(mesh, Mesh::ATTRIBUTE_NORMAL, &body.skin_normals[range]);
+        }
+    }
+    // A rewritten mesh is uploaded again, maybe elsewhere in the GPU buffers it shares with
+    // other meshes. Bevy only looks up where a mesh's vertices are when the entity drawing it
+    // changes, so without this, when many bodies wake at once, they are drawn for one frame
+    // with each other's vertices.
+    if !rewritten.is_empty() {
+        for mut mesh in &mut drawn {
+            if rewritten.contains(&mesh.id()) {
+                mesh.set_changed();
+            }
         }
     }
 }
