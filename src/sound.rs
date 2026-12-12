@@ -68,11 +68,11 @@ pub struct SoundParams {
 impl Default for SoundParams {
     fn default() -> Self {
         Self {
-            impact_min_speed: 0.5,
-            impact_max_speed: 5.0,
-            slide_min_speed: 0.35,
-            squeak_on: 0.15,
-            squeak_off: 0.07,
+            impact_min_speed: 5.0,
+            impact_max_speed: 20.0,
+            slide_min_speed: 0.5,
+            squeak_on: 0.3,
+            squeak_off: 0.2,
             squeak_full: 1.2,
             max_squeaks: 3,
             reference_mass: 2.0,
@@ -126,10 +126,7 @@ impl ContactSounds {
                 still_squeaking.insert(id, drive);
                 let level =
                     ((drive - p.squeak_off) / (p.squeak_full - p.squeak_off)).clamp(0.0, 1.0);
-                let freq = 520.0
-                    * pitch
-                    * (1.0 + 0.35 * r.slide_speed.min(4.0))
-                    * (1.0 + 0.25 * r.press.min(3.0));
+                let freq = 0.5 * r.slide_speed.exp2();
                 squeaks.push(Squeak {
                     id,
                     amp: p.volume * 0.35 * level.sqrt(),
@@ -259,14 +256,14 @@ impl SqueakVoice {
         let dt = 1.0 / SAMPLE_RATE as f32;
         let goal = self.target.amp;
         let rate = if goal > self.amp {
-            1.0 / 0.015
+            1.0 / 0.0015
         } else {
-            1.0 / 0.06
+            1.0 / 0.006
         };
         self.amp += (goal - self.amp) * (rate * dt).min(1.0);
         self.freq += (self.target.freq - self.freq) * (dt / 0.03).min(1.0);
         self.pan += (self.target.pan - self.pan) * (dt / 0.05).min(1.0);
-        self.drift = (self.drift + rng.next() * 0.002).clamp(-0.06, 0.06);
+        self.drift = (self.drift + rng.next() * 0.02).clamp(-0.06, 0.06);
         self.vibrato += 7.0 * dt;
         let f =
             self.freq * self.cycle_jitter * (1.0 + self.drift + 0.015 * (self.vibrato * TAU).sin());
