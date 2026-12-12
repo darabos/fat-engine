@@ -24,26 +24,36 @@ pub const ATTRIBUTE_REST_POSITION: MeshVertexAttribute =
 
 pub type SlimeMaterial = ExtendedMaterial<StandardMaterial, SlimeExtension>;
 
-#[derive(Clone, Copy, Debug, Reflect, ShaderType)]
-pub struct SlimeParams {
-    /// Only its rotation is used, to turn rest-pose gradients into world space.
-    pub body_from_world: Mat4,
-    /// Distance between warts.
-    pub wart_spacing: f32,
-    pub wart_height: f32,
-    /// Size of the dark blotches.
-    pub blotch_scale: f32,
-    pub blotch_darkness: f32,
-    /// Size of the ripples in the slime layer.
-    pub ripple_scale: f32,
-    pub ripple_strength: f32,
-    /// How fast the slime creeps downward, in body units per second.
-    pub flow_speed: f32,
-    /// Thickness at which light shining through has faded to about a third.
-    pub translucency_depth: f32,
-    /// Brightness of the faked sky reflected in the slime.
-    pub reflection: f32,
+mod shader_types {
+    // encase_derive generates per-field `check` functions that are intentionally
+    // consumed at compile time but reported as dead code by rustc.
+    #![allow(dead_code)]
+
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, Reflect, ShaderType)]
+    pub struct SlimeParams {
+        /// Only its rotation is used, to turn rest-pose gradients into world space.
+        pub body_from_world: Mat4,
+        /// Distance between warts.
+        pub wart_spacing: f32,
+        pub wart_height: f32,
+        /// Size of the dark blotches.
+        pub blotch_scale: f32,
+        pub blotch_darkness: f32,
+        /// Size of the ripples in the slime layer.
+        pub ripple_scale: f32,
+        pub ripple_strength: f32,
+        /// How fast the slime creeps downward, in body units per second.
+        pub flow_speed: f32,
+        /// Thickness at which light shining through has faded to about a third.
+        pub translucency_depth: f32,
+        /// Brightness of the faked sky reflected in the slime.
+        pub reflection: f32,
+    }
 }
+
+pub use shader_types::SlimeParams;
 
 impl Default for SlimeParams {
     fn default() -> Self {

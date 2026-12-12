@@ -8,20 +8,17 @@ use fat_engine::physics::{
     PHYSICS_HZ, Physics, SkinPart, SoftBody, SoftBodyShape, prepare_soft_body_shape,
     spawn_soft_body_from_shape,
 };
-use fat_engine::sound::{ContactSounds, Control, SAMPLE_RATE, SharedControl, Synth};
+use fat_engine::sound::{ContactSounds, SAMPLE_RATE, SharedControl, Synth};
 
 struct Asset {
     parts: Vec<SkinPart>,
     shape: SoftBodyShape,
-    indices: Vec<u32>,
-    rest: Vec<Vec3>,
     width: f32,
 }
 
 fn load(name: &str, scale: f32) -> Asset {
     let (doc, buffers, _) = gltf::import(format!("assets/{name}.glb")).expect("asset loads");
     let mut parts = Vec::new();
-    let mut indices = Vec::new();
     let mut rest: Vec<Vec3> = Vec::new();
     for mesh in doc.meshes() {
         for primitive in mesh.primitives() {
@@ -32,8 +29,6 @@ fn load(name: &str, scale: f32) -> Asset {
                 .map(|p| Vec3::from(p) * scale)
                 .collect();
             let part_indices: Vec<u32> = reader.read_indices().unwrap().into_u32().collect();
-            let base = rest.len() as u32;
-            indices.extend(part_indices.iter().map(|i| i + base));
             rest.extend(&positions);
             parts.push(SkinPart {
                 mesh: Handle::default(),
@@ -50,8 +45,6 @@ fn load(name: &str, scale: f32) -> Asset {
     Asset {
         parts,
         shape,
-        indices,
-        rest,
         width: hi.x - lo.x,
     }
 }
@@ -98,8 +91,6 @@ fn cube() -> Asset {
     Asset {
         parts,
         shape,
-        indices,
-        rest: positions,
         width: 1.0,
     }
 }
