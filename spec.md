@@ -42,3 +42,15 @@ sound, so things put down overlapping don't clap.
 The tuning is in `SoundParams`. `cargo run --release --example sounds <dir>` plays scripted
 collisions through the physics and writes what the synthesizer makes of them to
 `<dir>/contact_sounds.wav`.
+
+# Rendering
+
+Bodies and the ground are drawn as cartoons (`src/toon.rs`, `assets/shaders/toon.wgsl`), unless
+`ENABLE_SLIME_SHADER` is on. Each material keeps its base color but shows it in three flat tones
+from the sun: shadow (the base color times a cool tint), mid (the base color) and highlight (a
+small glossy spot mixed toward white). Shadows cast by the sun count as shadow.
+
+Black ink lines come from the depth and normal prepasses: an outline where the depth jumps behind
+a body, drawn on the body in front, and a thinner crease where the surface bends sharply, as
+between a pumpkin's lobes or where squeezed bodies meet. Lines are thicker up close, on the dark
+side, and where the jump behind them is bigger. The tuning is in `ToonParams`.

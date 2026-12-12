@@ -16,10 +16,13 @@ use fat_engine::slime::{
     ATTRIBUTE_REST_POSITION, BACK_FACE_LAYER, SlimeAssets, SlimeCamera, SlimeMaterial,
     SlimeMaterials, SlimePlugin,
 };
+use fat_engine::toon::{ToonCamera, ToonMaterial, ToonMaterials, ToonPlugin, toon_material};
 use std::collections::HashMap;
 use std::fs;
 
 const ENABLE_SLIME_SHADER: bool = false;
+/// Cartoon shading and ink lines, when the slime shader is off.
+const ENABLE_TOON_SHADER: bool = true;
 
 #[derive(Clone, Debug)]
 struct LogicBody {
@@ -63,7 +66,7 @@ fn main() {
             FrameTimeDiagnosticsPlugin::default(),
             LogDiagnosticsPlugin::default(),
         ))
-        .add_plugins((SoftBodyPlugin, SlimePlugin, ContactSoundPlugin))
+        .add_plugins((SoftBodyPlugin, SlimePlugin, ContactSoundPlugin, ToonPlugin))
         .insert_resource(GameBodies::default())
         .insert_resource(BodyAssets::default())
         .insert_resource(CameraView::default())
@@ -113,6 +116,7 @@ fn setup(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut toon_materials: ResMut<Assets<ToonMaterial>>,
 ) {
     let position = Vec3::new(7.0, 8.0, 9.0);
     let orbit = OrbitCamera {
@@ -126,6 +130,8 @@ fn setup(
         .id();
     if ENABLE_SLIME_SHADER {
         commands.entity(camera).insert(SlimeCamera);
+    } else if ENABLE_TOON_SHADER {
+        commands.entity(camera).insert(ToonCamera);
     }
     commands.spawn((
         PointLight {
@@ -144,14 +150,19 @@ fn setup(
         },
         Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -0.8, -0.5, 0.0)),
     ));
-    commands.spawn((
+    let ground = StandardMaterial {
+        base_color: Color::srgb(0.18, 0.22, 0.2),
+        ..default()
+    };
+    let mut ground_entity = commands.spawn((
         Mesh3d(meshes.add(Plane3d::default().mesh().size(20.0, 20.0))),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::srgb(0.18, 0.22, 0.2),
-            ..default()
-        })),
         Transform::from_xyz(4.0, 0.0, 4.0),
     ));
+    if ENABLE_TOON_SHADER && !ENABLE_SLIME_SHADER {
+        ground_entity.insert(MeshMaterial3d(toon_materials.add(toon_material(ground))));
+    } else {
+        ground_entity.insert(MeshMaterial3d(materials.add(ground)));
+    }
 }
 
 fn run_script_init(runtime: NonSendMut<ScriptRuntime>) {
@@ -273,6 +284,8 @@ fn spawn_loaded_bodies(
     standard_materials: Res<Assets<StandardMaterial>>,
     mut slime_materials: ResMut<Assets<SlimeMaterial>>,
     slime: Res<SlimeAssets>,
+    mut toons: ResMut<ToonMaterials>,
+    mut toon_materials: ResMut<Assets<ToonMaterial>>,
 ) {
     let handles = body_assets.handles.clone();
     for (index, handle) in handles.iter().enumerate() {
@@ -428,6 +441,16 @@ fn spawn_loaded_bodies(
                         MeshMaterial3d(slime.back_material.clone()),
                         RenderLayers::layer(BACK_FACE_LAYER),
                     ));
+                    parent.spawn((Mesh3d(mesh), MeshMaterial3d(material)));
+                }
+            });
+        } else if ENABLE_TOON_SHADER {
+            let toon_handles: Vec<Handle<ToonMaterial>> = materials
+                .iter()
+                .map(|m| toons.get(m, &standard_materials, &mut toon_materials))
+                .collect();
+            commands.entity(body_entity).with_children(|parent| {
+                for (mesh, material) in render_meshes.into_iter().zip(toon_handles) {
                     parent.spawn((Mesh3d(mesh), MeshMaterial3d(material)));
                 }
             });
