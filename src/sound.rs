@@ -1,5 +1,4 @@
-//! Procedural contact sounds: a wet clap when bodies hit each other, and a rubbery squeak when
-//! their surfaces slide past each other while pressed together.
+//! Procedural squeaks when body surfaces slide past each other while pressed together.
 //!
 //! The physics reports what each touching pair did ([`ContactReport`]); [`ContactSounds`] turns
 //! that into voices for the [`Synth`], which runs on the audio thread as one endless stream.
@@ -14,19 +13,6 @@ use std::time::Duration;
 
 pub const SAMPLE_RATE: u32 = 44_100;
 
-/// A clap to start playing.
-#[derive(Clone, Copy, Debug)]
-pub struct Impact {
-    /// Loudness, 0 to 1.
-    pub amp: f32,
-    /// 0 for a dull thud, 1 for a sharp slap.
-    pub brightness: f32,
-    /// Pitch factor: 1 for a body of the reference size, lower for bigger ones.
-    pub pitch: f32,
-    /// -1 left to 1 right.
-    pub pan: f32,
-}
-
 /// A squeak that should be sounding now.
 #[derive(Clone, Copy, Debug)]
 pub struct Squeak {
@@ -39,7 +25,6 @@ pub struct Squeak {
 /// What the game asks of the synthesizer; the audio thread picks it up between blocks.
 #[derive(Default)]
 pub struct Control {
-    pub impacts: Vec<Impact>,
     pub squeaks: Vec<Squeak>,
 }
 
@@ -48,10 +33,6 @@ pub type SharedControl = Arc<Mutex<Control>>;
 /// Tuning for turning contact reports into sounds.
 #[derive(Clone, Copy, Debug)]
 pub struct SoundParams {
-    /// Approach speed below which touching makes no clap.
-    pub impact_min_speed: f32,
-    /// Approach speed of the loudest clap.
-    pub impact_max_speed: f32,
     /// Sliding speed that doesn't count: the jiggle of bodies just pressed together.
     pub slide_min_speed: f32,
     /// Squeaking starts above this drive and stops below `squeak_off`.
@@ -60,28 +41,23 @@ pub struct SoundParams {
     /// Drive of the loudest squeak.
     pub squeak_full: f32,
     pub max_squeaks: usize,
-    /// Mass that sounds at the base pitch; heavier bodies sound lower.
-    pub reference_mass: f32,
     pub volume: f32,
 }
 
 impl Default for SoundParams {
     fn default() -> Self {
         Self {
-            impact_min_speed: 5.0,
-            impact_max_speed: 20.0,
             slide_min_speed: 0.5,
             squeak_on: 0.3,
             squeak_off: 0.2,
             squeak_full: 1.2,
             max_squeaks: 3,
-            reference_mass: 2.0,
             volume: 0.8,
         }
     }
 }
 
-/// Turns contact reports into claps and squeaks, remembering which pairs are squeaking.
+/// Turns contact reports into squeaks, remembering which pairs are squeaking.
 #[derive(Default)]
 pub struct ContactSounds {
     pub params: SoundParams,
@@ -107,18 +83,6 @@ impl ContactSounds {
         let mut squeaks = Vec::new();
         let mut still_squeaking = HashMap::new();
         for r in reports.iter().filter(|r| r.settled) {
-            let pitch = (p.reference_mass / r.mass.max(1e-3)).cbrt().clamp(0.4, 2.5);
-            if r.impact_speed > p.impact_min_speed {
-                let level = ((r.impact_speed - p.impact_min_speed)
-                    / (p.impact_max_speed - p.impact_min_speed))
-                    .clamp(0.0, 1.0);
-                control.impacts.push(Impact {
-                    amp: p.volume * (0.15 + 0.85 * level.powf(0.7)),
-                    brightness: level,
-                    pitch,
-                    pan: pan(r.point),
-                });
-            }
             let id = ((r.a.index() as u64) << 32) | r.b.index() as u64;
             let drive = (r.slide_speed - p.slide_min_speed).max(0.0) * r.press.max(0.0).sqrt();
             let was_on = self.squeaking.contains_key(&id);
@@ -135,9 +99,6 @@ impl ContactSounds {
                 });
             }
         }
-        // Without an audio device nothing takes them.
-        let excess = control.impacts.len().saturating_sub(32);
-        control.impacts.drain(..excess);
         squeaks.sort_by(|a, b| b.amp.total_cmp(&a.amp));
         squeaks.truncate(p.max_squeaks);
         self.squeaking = still_squeaking;
@@ -184,38 +145,6 @@ impl Svf {
 fn pan_gains(pan: f32) -> (f32, f32) {
     let angle = (pan.clamp(-1.0, 1.0) + 1.0) * FRAC_PI_4;
     (angle.cos(), angle.sin())
-}
-
-struct ClapVoice {
-    impact: Impact,
-    t: f32,
-    phase: f32,
-    noise: Svf,
-    body: Svf,
-}
-
-impl ClapVoice {
-    const LENGTH: f32 = 0.35;
-
-    fn sample(&mut self, rng: &mut Rng) -> f32 {
-        let dt = 1.0 / SAMPLE_RATE as f32;
-        let i = self.impact;
-        let t = self.t;
-        self.t += dt;
-        // The slap: a burst of noise, brighter for harder hits.
-        let attack = 1.0 - (-t / 0.0008).exp();
-        let cutoff = (900.0 + 2800.0 * i.brightness) * i.pitch.sqrt();
-        let (bp, _) = self.noise.run(rng.next(), cutoff, 0.9);
-        let slap = bp * attack * (-t / (0.018 + 0.02 * i.brightness)).exp();
-        // The jelly: a low wobble whose pitch drops as it settles.
-        let f = 110.0 * i.pitch * (1.0 + 1.2 * (-t / 0.012).exp());
-        self.phase = (self.phase + f * dt) % 1.0;
-        let wobble = (self.phase * TAU).sin() * attack * (-t / 0.07).exp();
-        // A wet, squelchy tail.
-        let (_, squelch) = self.body.run(rng.next(), 300.0 * i.pitch, 4.0);
-        let tail = squelch * (-t / 0.05).exp() * 0.5;
-        i.amp * (1.6 * slap + 0.7 * wobble + tail)
-    }
 }
 
 struct SqueakVoice {
@@ -281,48 +210,29 @@ impl SqueakVoice {
     }
 }
 
-/// Mixes the claps and squeaks into interleaved stereo samples.
+/// Mixes the squeaks into interleaved stereo samples.
 pub struct Synth {
     control: SharedControl,
-    claps: Vec<ClapVoice>,
     squeaks: Vec<SqueakVoice>,
     rng: Rng,
 }
 
 impl Synth {
-    const MAX_CLAPS: usize = 12;
     /// Frames between looks at the control.
     pub const BLOCK: usize = 128;
 
     pub fn new(control: SharedControl) -> Self {
         Self {
             control,
-            claps: Vec::new(),
             squeaks: Vec::new(),
             rng: Rng(0x9e37_79b9),
         }
     }
 
     fn poll(&mut self) {
-        let Ok(mut control) = self.control.try_lock() else {
+        let Ok(control) = self.control.try_lock() else {
             return;
         };
-        for impact in control.impacts.drain(..) {
-            if self.claps.len() >= Self::MAX_CLAPS {
-                // Drop the one that has faded the most.
-                let oldest = (0..self.claps.len())
-                    .max_by(|&a, &b| self.claps[a].t.total_cmp(&self.claps[b].t))
-                    .unwrap();
-                self.claps.swap_remove(oldest);
-            }
-            self.claps.push(ClapVoice {
-                impact,
-                t: 0.0,
-                phase: 0.0,
-                noise: Svf::default(),
-                body: Svf::default(),
-            });
-        }
         for voice in &mut self.squeaks {
             voice.target.amp = 0.0;
         }
@@ -340,12 +250,6 @@ impl Synth {
             self.poll();
             for frame in block.chunks_exact_mut(2) {
                 let (mut l, mut r) = (0.0, 0.0);
-                for voice in &mut self.claps {
-                    let s = voice.sample(&mut self.rng);
-                    let (gl, gr) = pan_gains(voice.impact.pan);
-                    l += s * gl;
-                    r += s * gr;
-                }
                 for voice in &mut self.squeaks {
                     let s = voice.sample(&mut self.rng);
                     let (gl, gr) = pan_gains(voice.pan);
@@ -355,7 +259,6 @@ impl Synth {
                 frame[0] = l.tanh();
                 frame[1] = r.tanh();
             }
-            self.claps.retain(|v| v.t < ClapVoice::LENGTH);
             self.squeaks.retain(|v| v.target.amp > 0.0 || v.amp > 1e-4);
         }
     }

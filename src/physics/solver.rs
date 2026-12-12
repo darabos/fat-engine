@@ -141,8 +141,6 @@ struct Pair {
     a: u32,
     b: u32,
     contacts: std::ops::Range<usize>,
-    /// How fast the pair's closest spheres were approaching when the step began.
-    approach: f32,
 }
 
 /// What a pair of touching bodies did in the last step, for sound effects and the like.
@@ -156,13 +154,9 @@ pub struct ContactReport {
     pub press: f32,
     /// How fast the touching surfaces slide past each other.
     pub slide_speed: f32,
-    /// How fast they were approaching, when they just started touching; otherwise zero.
-    pub impact_speed: f32,
     /// False while a body is new: bodies put down overlapping push apart in their first
-    /// moments, which is no impact or sliding to speak of.
+    /// moments, which is no sliding to speak of.
     pub settled: bool,
-    /// The mass of the lighter body.
-    pub mass: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -640,16 +634,14 @@ impl SoftWorld {
             }
         }
         let slots = &self.slots;
-        let (x, v) = (&self.x, &self.v);
-        let found: Vec<(usize, usize, Vec<Contact>, Vec<(u32, f32)>, f32)> = candidates
+        let found: Vec<(usize, usize, Vec<Contact>, Vec<(u32, f32)>)> = candidates
             .par_iter()
             .map_init(PairScratch::default, |scratch, &(i, j, margin)| {
                 let (a, b) = (slots[i].as_ref().unwrap(), slots[j].as_ref().unwrap());
                 let mut contacts = Vec::new();
                 let mut influences = Vec::new();
                 scratch.overlap(a, b, margin, Some((&mut contacts, &mut influences)));
-                let approach = approach_speed(&contacts, &influences, x, v);
-                (i, j, contacts, influences, approach)
+                (i, j, contacts, influences)
             })
             .collect();
         self.contacts.clear();
@@ -659,7 +651,7 @@ impl SoftWorld {
         self.pairs.clear();
         // Greedy coloring: a pair goes in the first batch neither of its bodies is in yet.
         let mut used: Vec<u64> = vec![0; n];
-        for (i, j, contacts, influences, approach) in found {
+        for (i, j, contacts, influences) in found {
             if contacts.is_empty() {
                 continue;
             }
@@ -685,7 +677,6 @@ impl SoftWorld {
             self.pairs.push(Pair {
                 a: i as u32,
                 b: j as u32,
-                approach,
                 contacts: range,
             });
             if slots[i].as_ref().unwrap().awake && slots[j].as_ref().unwrap().awake {
@@ -774,8 +765,7 @@ impl SoftWorld {
 
     fn report_contacts(&mut self, hs: f32, dt: f32) {
         const SETTLING_STEPS: u64 = 30;
-        let (slots, generations, was_touching) =
-            (&self.slots, &self.generations, &self.was_touching);
+        let (slots, generations) = (&self.slots, &self.generations);
         let (contacts, influences, push, x, v) = (
             &self.contacts,
             &self.influences,
@@ -816,7 +806,6 @@ impl SoftWorld {
                 // Each substep's push is an impulse of push / hs; over the step it is a force.
                 let force = total / (hs * dt);
                 let settled = a.version.min(b.version) >= SETTLING_STEPS;
-                let new = was_touching.binary_search(&(pair.a, pair.b)).is_err();
                 Some(ContactReport {
                     a: BodyHandle {
                         index: pair.a,
@@ -829,9 +818,7 @@ impl SoftWorld {
                     point: (point / total).into(),
                     press: force / (mass * 9.81),
                     slide_speed: slide / total,
-                    impact_speed: if new && settled { pair.approach } else { 0.0 },
                     settled,
-                    mass,
                 })
             })
             .collect();
@@ -1041,23 +1028,6 @@ unsafe fn solve_contact(
         unsafe { x.add(n, push_b * w) };
     }
     lambda
-}
-
-/// The fastest approach between the spheres of a pair's contacts.
-fn approach_speed(
-    contacts: &[Contact],
-    influences: &[(u32, f32)],
-    x: &[Vec3A],
-    v: &[Vec3A],
-) -> f32 {
-    let mut fastest = 0.0f32;
-    for c in contacts {
-        let (pa, va) = blend(&influences[c.a as usize..(c.a + c.a_len) as usize], x, v);
-        let (pb, vb) = blend(&influences[c.b as usize..(c.b + c.b_len) as usize], x, v);
-        let normal = (pa - pb).try_normalize().unwrap_or(c.fallback);
-        fastest = fastest.max((vb - va).dot(normal));
-    }
-    fastest
 }
 
 /// Position and velocity of a point riding the given nodes.

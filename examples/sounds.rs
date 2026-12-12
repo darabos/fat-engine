@@ -118,8 +118,8 @@ fn world() -> Physics {
 fn summary(tick: usize, reports: &[ContactReport]) {
     for r in reports {
         println!(
-            "  {tick:4} press {:6.2} slide {:5.2} impact {:5.2} mass {:5.2}",
-            r.press, r.slide_speed, r.impact_speed, r.mass
+            "  {tick:4} press {:6.2} slide {:5.2}",
+            r.press, r.slide_speed
         );
     }
 }
@@ -138,19 +138,13 @@ impl Recorder {
         let dt = 1.0 / PHYSICS_HZ as f32;
         physics.0.step(dt);
         let reports = physics.0.contact_reports();
-        if self.verbose && (tick % 6 == 0 || reports.iter().any(|r| r.impact_speed > 0.0)) {
+        if self.verbose && tick % 6 == 0 {
             summary(tick, reports);
         }
         {
             let mut control = self.control.lock().unwrap();
             self.sounds
                 .update(reports, |p| (p.x / 3.0).clamp(-0.8, 0.8), &mut control);
-            for i in &control.impacts {
-                println!(
-                    "  {tick:4} clap amp {:.2} bright {:.2} pitch {:.2}",
-                    i.amp, i.brightness, i.pitch
-                );
-            }
             if tick % 6 == 0 {
                 for q in &control.squeaks {
                     println!("  {tick:4} squeak amp {:.2} freq {:.0}", q.amp, q.freq);
