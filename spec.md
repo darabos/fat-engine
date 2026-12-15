@@ -25,6 +25,24 @@ Tuning lives in `lattice_params()` and `solver_params()` in `src/physics.rs`. Be
 
 Create a demo where a few assets are loaded from `assets/animals` and placed on a plane in this engine. Let the player move one of the bodies with the arrow keys.
 
+# Fur
+
+Every body is furry (`ENABLE_FUR` in `src/main.rs`), with shells and fins (`src/fur.rs`,
+`assets/shaders/fur.wgsl`). When a body is spawned, each of its meshes gets two extra meshes made
+of copies of its vertices: `SHELL_COUNT` stacked shells, and a quad standing on every edge (a
+fin). The soft body deforms them with the surface they copy (`SoftBody::add_derived_mesh`), and
+the vertex shader pushes each vertex out along its deformed normal by its height in the fur, with
+the tips drooping a little.
+
+- Shells: strands are cut out of each layer at random spots of three rotated grids in the rest
+  pose, so they stick to the body as it squishes. Each strand has a random length and tapers to
+  its tip, and the fur darkens toward the roots.
+- Fins fill in the silhouettes, where the gaps between shells would show. A fin shows more of its
+  strands the more it faces the camera, and fins away from the silhouette shrink to nothing in the
+  vertex shader, so they cost nothing there.
+- Fur takes its color from the surface material and texture, is lit like it, and receives
+  shadows. It casts none; the skin underneath does. Tuning is in `FurParams`.
+
 # Sound
 
 Contact sounds are synthesized, not recorded (`src/sound.rs`). After each step the solver reports

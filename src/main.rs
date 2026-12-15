@@ -4,8 +4,9 @@ use bevy::gltf::{Gltf, GltfMesh};
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 use bevy::render::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
-use bevy::render::view::RenderLayers;
+use bevy::render::view::{NoFrustumCulling, RenderLayers};
 use bevy::window::PrimaryWindow;
+use fat_engine::fur::{FurMaterial, FurMaterials, FurPlugin, build_fur};
 use fat_engine::physics::{
     Physics, SkinPart, SoftBody, SoftBodyPlugin, SoftBodyShape, prepare_soft_body_shape,
     spawn_soft_body_from_shape,
@@ -20,6 +21,7 @@ use std::collections::HashMap;
 use std::fs;
 
 const ENABLE_SLIME_SHADER: bool = false;
+const ENABLE_FUR: bool = true;
 
 #[derive(Clone, Debug)]
 struct LogicBody {
@@ -63,7 +65,7 @@ fn main() {
             FrameTimeDiagnosticsPlugin::default(),
             LogDiagnosticsPlugin::default(),
         ))
-        .add_plugins((SoftBodyPlugin, SlimePlugin, ContactSoundPlugin))
+        .add_plugins((SoftBodyPlugin, SlimePlugin, FurPlugin, ContactSoundPlugin))
         .insert_resource(GameBodies::default())
         .insert_resource(BodyAssets::default())
         .insert_resource(CameraView::default())
@@ -273,6 +275,8 @@ fn spawn_loaded_bodies(
     standard_materials: Res<Assets<StandardMaterial>>,
     mut slime_materials: ResMut<Assets<SlimeMaterial>>,
     slime: Res<SlimeAssets>,
+    mut fur: ResMut<FurMaterials>,
+    mut fur_materials: ResMut<Assets<FurMaterial>>,
 ) {
     let handles = body_assets.handles.clone();
     for (index, handle) in handles.iter().enumerate() {
@@ -308,6 +312,8 @@ fn spawn_loaded_bodies(
 
         let mut parts = Vec::new();
         let mut materials = Vec::new();
+        // Per part: shell and fin meshes, with the part vertex each of their vertices copies.
+        let mut fur_parts = Vec::new();
         for gltf_mesh_handle in &gltf.meshes {
             let Some(gltf_mesh) = gltf_meshes.get(gltf_mesh_handle) else {
                 continue;
@@ -338,6 +344,14 @@ fn spawn_loaded_bodies(
                         ATTRIBUTE_REST_POSITION,
                         positions.iter().map(|p| p.to_array()).collect::<Vec<_>>(),
                     );
+                }
+                if ENABLE_FUR {
+                    let fur_geometry =
+                        build_fur(source_mesh, &positions, &normals, &indices, &fur.params);
+                    fur_parts.push([
+                        (meshes.add(fur_geometry.shells), fur_geometry.shell_source),
+                        (meshes.add(fur_geometry.fins), fur_geometry.fin_source),
+                    ]);
                 }
                 let render_mesh = meshes.add(copy);
                 materials.push(primitive.material.clone().unwrap_or_default());
@@ -383,7 +397,7 @@ fn spawn_loaded_bodies(
             .shapes
             .get(&shape_key)
             .expect("shape was prepared or already cached");
-        let Some(soft_body) =
+        let Some(mut soft_body) =
             spawn_soft_body_from_shape(&mut physics, shape, parts, body.position, body.rotation)
         else {
             warn!(
@@ -399,6 +413,16 @@ fn spawn_loaded_bodies(
             vertices,
             triangles
         );
+        let mut fur_children = Vec::new();
+        for (part, ([shells, fins], material)) in fur_parts.into_iter().zip(&materials).enumerate()
+        {
+            let (shell_material, fin_material) =
+                fur.get(material, &standard_materials, &mut fur_materials);
+            for ((mesh, source), material) in [(shells, shell_material), (fins, fin_material)] {
+                soft_body.add_derived_mesh(part, mesh.clone(), source);
+                fur_children.push((mesh, material));
+            }
+        }
         let body_entity = commands
             .spawn((
                 LogicFrame {
@@ -438,6 +462,12 @@ fn spawn_loaded_bodies(
                 }
             });
         }
+        commands.entity(body_entity).with_children(|parent| {
+            for (mesh, material) in fur_children {
+                // The fur sticks out of the bounds the mesh had when it was spawned.
+                parent.spawn((Mesh3d(mesh), MeshMaterial3d(material), NoFrustumCulling));
+            }
+        });
     }
 }
 

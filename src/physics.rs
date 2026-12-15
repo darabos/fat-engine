@@ -46,6 +46,14 @@ struct SkinSlice {
     mesh: Handle<Mesh>,
     start: usize,
     len: usize,
+    derived: Vec<DerivedMesh>,
+}
+
+/// A mesh made of copies of a part's vertices, deformed along with it.
+struct DerivedMesh {
+    mesh: Handle<Mesh>,
+    /// For each vertex of the mesh, the part vertex it copies.
+    source: Vec<u32>,
 }
 
 #[derive(Component)]
@@ -58,6 +66,22 @@ pub struct SoftBody {
     synced: Option<u64>,
     skin_positions: Vec<[f32; 3]>,
     skin_normals: Vec<[f32; 3]>,
+}
+
+impl SoftBody {
+    /// Deforms `mesh` with part `part` (in the order the parts were given): vertex `i` of `mesh`
+    /// gets the position and normal of the part's vertex `source[i]`. For extra geometry that
+    /// rides the surface, such as fur.
+    pub fn add_derived_mesh(&mut self, part: usize, mesh: Handle<Mesh>, source: Vec<u32>) {
+        let slice = &mut self.slices[part];
+        assert!(
+            source.iter().all(|&i| (i as usize) < slice.len),
+            "derived mesh copies a vertex its part does not have"
+        );
+        slice.derived.push(DerivedMesh { mesh, source });
+        // Written at the next sync, even if the body is asleep.
+        self.synced = None;
+    }
 }
 
 /// Geometry-derived lattice shared by every instance of the same asset.
@@ -123,6 +147,7 @@ pub fn spawn_soft_body_from_shape(
             mesh: part.mesh,
             start,
             len: part.positions.len(),
+            derived: Vec::new(),
         });
         start += part.positions.len();
     }
@@ -196,8 +221,18 @@ fn sync_meshes(
                 continue;
             };
             let range = slice.start..slice.start + slice.len;
-            write_attribute(mesh, Mesh::ATTRIBUTE_POSITION, &body.skin_positions[range.clone()]);
-            write_attribute(mesh, Mesh::ATTRIBUTE_NORMAL, &body.skin_normals[range]);
+            let positions = &body.skin_positions[range.clone()];
+            let normals = &body.skin_normals[range];
+            write_attribute(mesh, Mesh::ATTRIBUTE_POSITION, positions);
+            write_attribute(mesh, Mesh::ATTRIBUTE_NORMAL, normals);
+            for derived in &slice.derived {
+                rewritten.insert(derived.mesh.id());
+                let Some(mesh) = meshes.get_mut(&derived.mesh) else {
+                    continue;
+                };
+                gather_attribute(mesh, Mesh::ATTRIBUTE_POSITION, positions, &derived.source);
+                gather_attribute(mesh, Mesh::ATTRIBUTE_NORMAL, normals, &derived.source);
+            }
         }
     }
     // A rewritten mesh is uploaded again, maybe elsewhere in the GPU buffers it shares with
@@ -226,6 +261,25 @@ fn write_attribute(
         }
     }
     mesh.insert_attribute(attribute, values.to_vec());
+}
+
+/// Overwrites a vertex attribute in place with `values[source[i]]` for each vertex `i`.
+fn gather_attribute(
+    mesh: &mut Mesh,
+    attribute: bevy::render::mesh::MeshVertexAttribute,
+    values: &[[f32; 3]],
+    source: &[u32],
+) {
+    if let Some(VertexAttributeValues::Float32x3(existing)) = mesh.attribute_mut(attribute) {
+        if existing.len() == source.len() {
+            for (out, &i) in existing.iter_mut().zip(source) {
+                *out = values[i as usize];
+            }
+            return;
+        }
+    }
+    let gathered: Vec<[f32; 3]> = source.iter().map(|&i| values[i as usize]).collect();
+    mesh.insert_attribute(attribute, gathered);
 }
 
 #[cfg(test)]
