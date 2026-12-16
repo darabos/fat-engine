@@ -166,12 +166,16 @@ fn run_script_init(runtime: NonSendMut<ScriptRuntime>) {
 }
 
 fn run_script_update(keyboard: Res<ButtonInput<KeyCode>>, mut runtime: NonSendMut<ScriptRuntime>) {
+    let pressed: Vec<&str> = SCRIPT_BUTTONS
+        .iter()
+        .filter_map(|(name, key)| keyboard.pressed(*key).then_some(*name))
+        .collect();
     let just_pressed: Vec<&str> = SCRIPT_BUTTONS
         .iter()
         .filter_map(|(name, key)| keyboard.just_pressed(*key).then_some(*name))
         .collect();
     runtime
-        .update(&just_pressed)
+        .update(&pressed, &just_pressed)
         .expect("Lua _update hook failed");
 }
 
@@ -522,6 +526,68 @@ mod script_input_tests {
     use std::collections::HashSet;
 
     #[test]
+    fn btn_tracks_held_keys_and_aliases() {
+        let runtime = ScriptRuntime::new(
+            r#"
+                function _update()
+                    if game.btn("A") then game.add_entity("held A", 0, 0) end
+                    if game.btnp("A") then game.add_entity("pressed A", 0, 0) end
+                    if game.btn("1") then game.add_entity("held 1", 0, 0) end
+                end
+            "#,
+            "test.lua",
+        )
+        .unwrap();
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .insert_non_send_resource(runtime)
+            .add_systems(Update, run_script_update);
+
+        fn names(app: &mut App) -> HashSet<String> {
+            app.update();
+            app.world_mut()
+                .non_send_resource_mut::<ScriptRuntime>()
+                .drain_commands()
+                .into_iter()
+                .filter_map(|command| match command {
+                    GameCommand::AddEntity { asset_name, .. } => Some(asset_name),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        assert!(names(&mut app).is_empty());
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyA);
+        assert_eq!(
+            names(&mut app),
+            ["held A".to_owned(), "pressed A".to_owned()].into()
+        );
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+        assert_eq!(names(&mut app), ["held A".to_owned()].into());
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .release(KeyCode::KeyA);
+        assert!(names(&mut app).is_empty());
+
+        let input = &mut app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        input.press(KeyCode::Digit1);
+        input.press(KeyCode::Numpad1);
+        assert_eq!(names(&mut app), ["held 1".to_owned()].into());
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .release(KeyCode::Digit1);
+        assert_eq!(names(&mut app), ["held 1".to_owned()].into());
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .release(KeyCode::Numpad1);
+        assert!(names(&mut app).is_empty());
+    }
+
+    #[test]
     fn lua_receives_all_supported_keys_only_on_the_press_frame() {
         let runtime = ScriptRuntime::new(
             r#"
@@ -793,7 +859,7 @@ mod script_asset_tests {
 
         app.world_mut()
             .non_send_resource_mut::<ScriptRuntime>()
-            .update(&["up"])
+            .update(&["up"], &["up"])
             .unwrap();
         app.update();
         let physics = app.world().resource::<Physics>();
@@ -802,7 +868,7 @@ mod script_asset_tests {
 
         app.world_mut()
             .non_send_resource_mut::<ScriptRuntime>()
-            .update(&["down"])
+            .update(&["down"], &["down"])
             .unwrap();
         app.update();
         let physics = app.world().resource::<Physics>();
@@ -811,7 +877,7 @@ mod script_asset_tests {
 
         app.world_mut()
             .non_send_resource_mut::<ScriptRuntime>()
-            .update(&["right"])
+            .update(&["right"], &["right"])
             .unwrap();
         app.update();
         assert_eq!(app.world().resource::<GameBodies>().0[0].scale, 0.75);

@@ -144,6 +144,7 @@ pub enum GameCommand {
 struct GameBridge {
     next_handle: u64,
     commands: Vec<GameCommand>,
+    pressed: HashSet<String>,
     just_pressed: HashSet<String>,
 }
 
@@ -207,15 +208,20 @@ impl ScriptRuntime {
             })?,
         )?;
 
+        let held_bridge = Rc::clone(&bridge);
+        game.set(
+            "btn",
+            lua.create_function(move |_, button: String| {
+                Self::validate_button(&button)?;
+                Ok(held_bridge.borrow().pressed.contains(&button))
+            })?,
+        )?;
+
         let input_bridge = Rc::clone(&bridge);
         game.set(
             "btnp",
             lua.create_function(move |_, button: String| {
-                if !SCRIPT_BUTTONS.iter().any(|(name, _)| *name == button) {
-                    return Err(mlua::Error::RuntimeError(format!(
-                        "unknown button {button:?}"
-                    )));
-                }
+                Self::validate_button(&button)?;
                 Ok(input_bridge.borrow().just_pressed.contains(&button))
             })?,
         )?;
@@ -235,12 +241,22 @@ impl ScriptRuntime {
         self.call_hook("_init")
     }
 
-    pub fn update(&mut self, just_pressed: &[&str]) -> mlua::Result<()> {
-        self.bridge.borrow_mut().just_pressed = just_pressed
-            .iter()
-            .map(|button| (*button).to_owned())
-            .collect();
+    pub fn update(&mut self, pressed: &[&str], just_pressed: &[&str]) -> mlua::Result<()> {
+        let mut bridge = self.bridge.borrow_mut();
+        bridge.pressed = pressed.iter().map(|button| (*button).to_owned()).collect();
+        bridge.just_pressed = just_pressed.iter().map(|button| (*button).to_owned()).collect();
+        drop(bridge);
         self.call_hook("_update")
+    }
+
+    fn validate_button(button: &str) -> mlua::Result<()> {
+        if SCRIPT_BUTTONS.iter().any(|(name, _)| *name == button) {
+            Ok(())
+        } else {
+            Err(mlua::Error::RuntimeError(format!(
+                "unknown button {button:?}"
+            )))
+        }
     }
 
     pub fn drain_commands(&mut self) -> Vec<GameCommand> {
@@ -458,6 +474,14 @@ mod tests {
         assert!(error.contains("unknown button \"a\""), "{error}");
     }
 
+    #[test]
+    fn btn_rejects_unknown_button_names() {
+        let runtime =
+            ScriptRuntime::new(r#"function _init() game.btn("a") end"#, "test.lua").unwrap();
+        let error = runtime.initialize().unwrap_err().to_string();
+        assert!(error.contains("unknown button \"a\""), "{error}");
+    }
+
     fn sokoban_runtime() -> (ScriptRuntime, Vec<GameCommand>) {
         let source = include_str!("../assets/scripts/sokoban.lua");
         let mut runtime = ScriptRuntime::new(source, "sokoban.lua").expect("Sokoban parses");
@@ -514,19 +538,19 @@ mod tests {
             .unwrap()
             .0;
 
-        runtime.update(&["up"]).unwrap();
+        runtime.update(&["up"], &["up"]).unwrap();
         assert!(runtime.drain_commands().contains(&GameCommand::MoveTo {
             handle: player,
             x: 2.0,
             y: 2.0,
         }));
-        runtime.update(&["right"]).unwrap();
+        runtime.update(&["right"], &["right"]).unwrap();
         assert!(runtime.drain_commands().contains(&GameCommand::MoveTo {
             handle: first_box,
             x: 3.1,
             y: 2.0,
         }));
-        runtime.update(&[]).unwrap();
+        runtime.update(&[], &[]).unwrap();
         assert!(runtime.drain_commands().contains(&GameCommand::MoveTo {
             handle: first_box,
             x: 3.19,
@@ -536,7 +560,7 @@ mod tests {
         let mut previous_position = (0.0, 0.0);
         let mut previous_box_x = 0.0;
         for direction in ["up", "right"] {
-            runtime.update(&[direction]).unwrap();
+            runtime.update(&[direction], &[direction]).unwrap();
             for command in runtime.drain_commands() {
                 if let GameCommand::MoveTo { handle, x, y } = command {
                     if handle == player {
@@ -548,7 +572,7 @@ mod tests {
                 }
             }
         }
-        runtime.update(&["down"]).unwrap();
+        runtime.update(&["down"], &["down"]).unwrap();
         let commands = runtime.drain_commands();
         assert!(
             commands.iter().any(|command| matches!(
@@ -574,7 +598,7 @@ mod tests {
         let (mut runtime, _) = sokoban_runtime();
         let mut previous_box_x = 0.0;
         for _ in 0..2 {
-            runtime.update(&["right"]).unwrap();
+            runtime.update(&["right"], &["right"]).unwrap();
             for command in runtime.drain_commands() {
                 if let GameCommand::MoveTo { handle, x, .. } = command {
                     if handle == first_box {
@@ -583,7 +607,7 @@ mod tests {
                 }
             }
         }
-        runtime.update(&["right"]).unwrap();
+        runtime.update(&["right"], &["right"]).unwrap();
         assert!(
             runtime.drain_commands().iter().any(|command| matches!(
                 command,
@@ -629,11 +653,11 @@ mod tests {
                 'r' => "right",
                 _ => unreachable!(),
             };
-            runtime.update(&[direction]).unwrap();
+            runtime.update(&[direction], &[direction]).unwrap();
             runtime.drain_commands();
         }
         for _ in 0..180 {
-            runtime.update(&[]).unwrap();
+            runtime.update(&[], &[]).unwrap();
             for command in runtime.drain_commands() {
                 if let GameCommand::MoveTo { handle, x, y } = command {
                     if let Some(position) = boxes.get_mut(&handle) {
@@ -677,7 +701,7 @@ mod tests {
             }
         )));
 
-        runtime.update(&["right"]).expect("_update runs");
+        runtime.update(&["right"], &["right"]).expect("_update runs");
         let commands = runtime.drain_commands();
         assert!(commands.iter().any(|command| matches!(
             command,
