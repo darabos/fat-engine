@@ -13,6 +13,8 @@ XXXXXXXX
 local tiles = {}
 local boxes = {}
 local player = { rot = 0, rrot = 0 }
+local entities = {}
+local walls = {}
 
 function _init()
     game.params.cell_stiffness = 0.1
@@ -36,24 +38,28 @@ function _init()
             local tile = line:sub(i, i)
             tiles[y][x] = tile
             if tile == "X" then
-                game.add_entity(wall_model, x, y, 1.3)
+                walls[#walls + 1] = game.add_entity(wall_model, x, y, 1.3)
             end
             if tile == "." or tile == "0" then
-                game.add_entity(target_model, x, y, 1.3)
+                entities[#entities + 1] = game.add_entity(target_model, x, y, 1.3)
             end
             if tile == "O" or tile == "0" then
+                local e = game.add_entity(box_model, x, y, 1.5)
+                entities[#entities + 1] = e
                 table.insert(boxes, {
                     x = x,
                     y = y,
                     rx = x,
                     ry = y,
-                    entity = game.add_entity(box_model, x, y, 1.5),
+                    entity = e,
+                    delay = 0,
                 })
             end
             if tile == "S" then
                 player.x, player.y = x, y
                 player.rx, player.ry = x, y
                 player.entity = game.add_entity(player_model, x, y, 1.5)
+                entities[#entities + 1] = player.entity
             end
         end
     end
@@ -84,6 +90,7 @@ local function move_player(dx, dy, rotation)
         if not is_open(box_x, box_y) or box_at(box_x, box_y) then
             return
         end
+        box.delay = 10
         box.x, box.y = box_x, box_y
     end
     player.x, player.y = x, y
@@ -102,10 +109,30 @@ function _update()
     if game.btnp("right") then
         move_player(1, 0, 90)
     end
+    if game.btnp("S") then
+        for _, entity in ipairs(entities) do
+            entity.set_scale(0.9)
+        end
+        for _, entity in ipairs(walls) do
+            entity.set_scale(1)
+        end
+    end
+    if game.btnp("D") then
+        for _, entity in ipairs(entities) do
+            entity.set_scale(1.5)
+        end
+        for _, entity in ipairs(walls) do
+            entity.set_scale(1.3)
+        end
+    end
     for _, box in ipairs(boxes) do
-        box.rx = 0.9 * box.rx + 0.1 * box.x
-        box.ry = 0.9 * box.ry + 0.1 * box.y
-        box.entity.move_to(box.rx, box.ry)
+        if box.delay > 0 then
+            box.delay = box.delay - 1
+        else
+            box.rx = 0.9 * box.rx + 0.1 * box.x
+            box.ry = 0.9 * box.ry + 0.1 * box.y
+            box.entity.move_to(box.rx, box.ry)
+        end
     end
     player.rx = 0.9 * player.rx + 0.1 * player.x
     player.ry = 0.9 * player.ry + 0.1 * player.y
