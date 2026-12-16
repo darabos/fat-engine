@@ -92,7 +92,7 @@ pub struct ScriptRuntime {
 }
 
 impl ScriptRuntime {
-    pub fn new(source: &str) -> mlua::Result<Self> {
+    pub fn new(source: &str, name: &str) -> mlua::Result<Self> {
         let lua = Lua::new();
         let bridge = Rc::new(RefCell::new(GameBridge::default()));
         let game = lua.create_table()?;
@@ -170,9 +170,7 @@ impl ScriptRuntime {
         )?;
 
         lua.globals().set("game", game)?;
-        lua.load(source)
-            .set_name("assets/scripts/logic.lua")
-            .exec()?;
+        lua.load(source).set_name(name).exec()?;
 
         Ok(Self { lua, bridge })
     }
@@ -375,7 +373,8 @@ mod tests {
     #[test]
     fn logic_lua_initializes_entities_and_uses_pressed_buttons() {
         let source = include_str!("../assets/scripts/logic.lua");
-        let mut runtime = ScriptRuntime::new(source).expect("the sample Lua script parses");
+        let mut runtime =
+            ScriptRuntime::new(source, "test.lua").expect("the sample Lua script parses");
 
         runtime.initialize().expect("_init runs");
         let init_commands = runtime.drain_commands();
@@ -430,7 +429,7 @@ mod tests {
                 entity.remove()
             end
         "#;
-        let runtime = ScriptRuntime::new(source).expect("test Lua parses");
+        let runtime = ScriptRuntime::new(source, "test.lua").expect("test Lua parses");
         runtime.initialize().expect("_init runs");
 
         assert!(matches!(
@@ -450,7 +449,7 @@ mod tests {
                 game.add_entity("b", 1, 2, 2.5)
             end
         "#;
-        let runtime = ScriptRuntime::new(source).expect("test Lua parses");
+        let runtime = ScriptRuntime::new(source, "test.lua").expect("test Lua parses");
         runtime.initialize().expect("_init runs");
         let bridge = runtime.bridge.borrow();
         let scales: Vec<f32> = bridge
@@ -471,7 +470,7 @@ mod tests {
                 game.add_entity("a", 1, 2, 0)
             end
         "#;
-        let runtime = ScriptRuntime::new(source).expect("test Lua parses");
+        let runtime = ScriptRuntime::new(source, "test.lua").expect("test Lua parses");
         assert!(runtime.initialize().is_err());
     }
 
@@ -485,7 +484,7 @@ mod tests {
                 game.params.ground = nil
             end
         "#;
-        let mut runtime = ScriptRuntime::new(source).expect("test Lua parses");
+        let mut runtime = ScriptRuntime::new(source, "test.lua").expect("test Lua parses");
         runtime.initialize().expect("_init runs");
 
         assert_eq!(
@@ -507,6 +506,7 @@ mod tests {
                     game.params.substeps = 2.5
                 end
             "#,
+            "test.lua",
         )
         .expect("test Lua parses");
 

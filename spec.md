@@ -1,6 +1,6 @@
 We're creating a soft body game engine in Bevy. It is made up of two parts: logic and display.
 
-The logic side is driven by `assets/scripts/logic.lua`. Lua's optional `_init()` hook runs once at startup, and `_update()` runs once per rendered frame. The global `game` table provides `add_entity(asset, x, y, scale)`, `set_camera_view(x, y, width, height)`, and `btnp(button)` (`up`, `down`, `left`, or `right`). Entity asset names are paths relative to `assets`; `.glb` is appended when omitted. The optional `scale` (default 1) uniformly scales the entity, including its physics shape. Entity handles provide `move_to(x, y)`, `set_rotation(degrees)`, and `remove()`. Lua's x/y plane maps to world x/z, with rotation around the world y axis.
+Run any Lua script by passing its path as the only argument, for example `cargo run -- assets/scripts/logic.lua`. Lua's optional `_init()` hook runs once at startup, and `_update()` runs once per rendered frame. The global `game` table provides `add_entity(asset, x, y, scale)`, `set_camera_view(x, y, width, height)`, and `btnp(button)` (`up`, `down`, `left`, or `right`). Entity asset paths must include the `.glb` extension and are resolved relative to the script file. The optional `scale` (default 1) uniformly scales the entity, including its physics shape. Entity handles provide `move_to(x, y)`, `set_rotation(degrees)`, and `remove()`. Lua's x/y plane maps to world x/z, with rotation around the world y axis.
 
 On the logic side, each object has an asset name, a position and a rotation. Nothing more!
 

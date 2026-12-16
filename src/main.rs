@@ -1,10 +1,9 @@
-use bevy::asset::LoadState;
+use bevy::asset::{LoadState, UnapprovedPathMode};
 use bevy::diagnostic::{FrameTimeDiagnosticsPlugin, LogDiagnosticsPlugin};
 use bevy::gltf::{Gltf, GltfMesh};
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 use bevy::render::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
-use bevy::render::view::RenderLayers;
 use bevy::window::PrimaryWindow;
 use fat_engine::physics::{
     Physics, SkinPart, SoftBody, SoftBodyPlugin, SoftBodyShape, prepare_soft_body_shape,
@@ -12,19 +11,23 @@ use fat_engine::physics::{
 };
 use fat_engine::scripting::{GameCommand, ScriptRuntime};
 use fat_engine::sound::ContactSoundPlugin;
-use fat_engine::slime::{
-    ATTRIBUTE_REST_POSITION, BACK_FACE_LAYER, SlimeAssets, SlimeCamera, SlimeMaterial,
-    SlimeMaterials, SlimePlugin,
-};
 use std::collections::HashMap;
+use std::env;
 use std::fs;
+use std::path::{Path, PathBuf};
 
-const ENABLE_SLIME_SHADER: bool = false;
+fn script_asset_plugin(script_directory: &Path) -> AssetPlugin {
+    AssetPlugin {
+        file_path: script_directory.to_string_lossy().into_owned(),
+        unapproved_path_mode: UnapprovedPathMode::Deny,
+        ..default()
+    }
+}
 
 #[derive(Clone, Debug)]
 struct LogicBody {
     handle: u64,
-    asset_name: String,
+    asset_path: String,
     position: Vec3,
     rotation: Quat,
     scale: f32,
@@ -49,21 +52,30 @@ struct LogicFrame {
 }
 
 fn main() {
-    let script = fs::read_to_string("assets/scripts/logic.lua")
-        .expect("failed to read assets/scripts/logic.lua");
-    let script_runtime =
-        ScriptRuntime::new(&script).expect("failed to initialize assets/scripts/logic.lua");
+    let mut args = env::args_os().skip(1);
+    let script_path = args
+        .next()
+        .map(PathBuf::from)
+        .expect("usage: fat-engine <script-path>");
+    assert!(
+        args.next().is_none(),
+        "expected exactly one command-line argument: script path"
+    );
+    let script_path = fs::canonicalize(&script_path)
+        .unwrap_or_else(|error| panic!("failed to resolve {}: {error}", script_path.display()));
+    let asset_root = script_path.parent().unwrap_or_else(|| Path::new(""));
+    let script = fs::read_to_string(&script_path)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", script_path.display()));
+    let script_runtime = ScriptRuntime::new(&script, &script_path.display().to_string())
+        .unwrap_or_else(|error| panic!("failed to initialize {}: {error}", script_path.display()));
 
     App::new()
-        .add_plugins(DefaultPlugins.set(AssetPlugin {
-            file_path: "assets".into(),
-            ..default()
-        }))
+        .add_plugins(DefaultPlugins.set(script_asset_plugin(asset_root)))
         .add_plugins((
             FrameTimeDiagnosticsPlugin::default(),
             LogDiagnosticsPlugin::default(),
         ))
-        .add_plugins((SoftBodyPlugin, SlimePlugin, ContactSoundPlugin))
+        .add_plugins((SoftBodyPlugin, ContactSoundPlugin))
         .insert_resource(GameBodies::default())
         .insert_resource(BodyAssets::default())
         .insert_resource(CameraView::default())
@@ -121,12 +133,7 @@ fn setup(
         yaw: position.x.atan2(position.z),
         pitch: (position.y / position.length()).acos(),
     };
-    let camera = commands
-        .spawn((Camera3d::default(), orbit.transform(), orbit))
-        .id();
-    if ENABLE_SLIME_SHADER {
-        commands.entity(camera).insert(SlimeCamera);
-    }
+    commands.spawn((Camera3d::default(), orbit.transform(), orbit));
     commands.spawn((
         PointLight {
             intensity: 1800.0,
@@ -200,19 +207,14 @@ fn apply_script_commands(
                     warn!("Lua attempted to reuse entity handle {handle}");
                     continue;
                 }
-                let asset_path = if asset_name.ends_with(".glb") {
-                    asset_name.clone()
-                } else {
-                    format!("{asset_name}.glb")
-                };
                 let asset_handle = body_assets
                     .by_path
-                    .entry(asset_path.clone())
-                    .or_insert_with(|| asset_server.load(asset_path))
+                    .entry(asset_name.clone())
+                    .or_insert_with(|| asset_server.load_override(asset_name.clone()))
                     .clone();
                 bodies.0.push(LogicBody {
                     handle,
-                    asset_name,
+                    asset_path: asset_name,
                     position: Vec3::new(x, 0.0, y),
                     rotation: Quat::IDENTITY,
                     scale,
@@ -270,9 +272,6 @@ fn spawn_loaded_bodies(
     gltf_meshes: Res<Assets<GltfMesh>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut physics: ResMut<Physics>,
-    standard_materials: Res<Assets<StandardMaterial>>,
-    mut slime_materials: ResMut<Assets<SlimeMaterial>>,
-    slime: Res<SlimeAssets>,
 ) {
     let handles = body_assets.handles.clone();
     for (index, handle) in handles.iter().enumerate() {
@@ -287,7 +286,7 @@ fn spawn_loaded_bodies(
             if let Some(LoadState::Failed(error)) = asset_server.get_load_state(handle.id()) {
                 warn!(
                     "failed to load script entity asset {}: {error}",
-                    bodies.0[index].asset_name
+                    bodies.0[index].asset_path
                 );
                 body_assets.spawned[index] = true;
             }
@@ -317,7 +316,7 @@ fn spawn_loaded_bodies(
                     continue;
                 };
                 if source_mesh.primitive_topology() != PrimitiveTopology::TriangleList {
-                    warn!("{}: skipping a non-triangle primitive", body.asset_name);
+                    warn!("{}: skipping a non-triangle primitive", body.asset_path);
                     continue;
                 }
                 let (Some(positions), Some(indices)) =
@@ -325,20 +324,14 @@ fn spawn_loaded_bodies(
                 else {
                     warn!(
                         "{}: skipping a primitive without positions or indices",
-                        body.asset_name
+                        body.asset_path
                     );
                     continue;
                 };
                 let positions: Vec<Vec3> = positions.into_iter().map(|p| p * body.scale).collect();
                 let normals = extract_normals(source_mesh).unwrap_or_default();
                 // A private copy, so two bodies of the same asset deform independently.
-                let mut copy = source_mesh.clone();
-                if ENABLE_SLIME_SHADER {
-                    copy.insert_attribute(
-                        ATTRIBUTE_REST_POSITION,
-                        positions.iter().map(|p| p.to_array()).collect::<Vec<_>>(),
-                    );
-                }
+                let copy = source_mesh.clone();
                 let render_mesh = meshes.add(copy);
                 materials.push(primitive.material.clone().unwrap_or_default());
                 parts.push(SkinPart {
@@ -350,27 +343,22 @@ fn spawn_loaded_bodies(
             }
         }
         if parts.is_empty() {
-            warn!("GLB body {} has no usable primitive", body.asset_name);
+            warn!("GLB body {} has no usable primitive", body.asset_path);
             continue;
         }
 
-        let asset_path = if body.asset_name.ends_with(".glb") {
-            body.asset_name.clone()
-        } else {
-            format!("{}.glb", body.asset_name)
-        };
-        let shape_key = (asset_path, body.scale.to_bits());
+        let shape_key = (body.asset_path.clone(), body.scale.to_bits());
         if !body_assets.shapes.contains_key(&shape_key) {
             let Some(shape) = prepare_soft_body_shape(&parts) else {
                 warn!(
                     "GLB body {} could not be filled with cells",
-                    body.asset_name
+                    body.asset_path
                 );
                 continue;
             };
             info!(
                 "prepared soft-body shape for {}: primitives={}",
-                body.asset_name,
+                body.asset_path,
                 parts.len()
             );
             body_assets.shapes.insert(shape_key.clone(), shape);
@@ -388,13 +376,13 @@ fn spawn_loaded_bodies(
         else {
             warn!(
                 "GLB body {} could not be spawned from its cached shape",
-                body.asset_name
+                body.asset_path
             );
             continue;
         };
         debug!(
             "spawned {} instance: primitives={} vertices={} triangles={}",
-            body.asset_name,
+            body.asset_path,
             render_meshes.len(),
             vertices,
             triangles
@@ -409,35 +397,11 @@ fn spawn_loaded_bodies(
                 Visibility::default(),
             ))
             .id();
-        if ENABLE_SLIME_SHADER {
-            // Each body gets its own copies, as the materials carry the body's pose.
-            let slime_handles: Vec<Handle<SlimeMaterial>> = materials
-                .iter()
-                .map(|handle| {
-                    let base = standard_materials.get(handle).cloned().unwrap_or_default();
-                    slime_materials.add(slime.material(base))
-                })
-                .collect();
-            commands
-                .entity(body_entity)
-                .insert(SlimeMaterials(slime_handles.clone()));
-            commands.entity(body_entity).with_children(|parent| {
-                for (mesh, material) in render_meshes.into_iter().zip(slime_handles) {
-                    parent.spawn((
-                        Mesh3d(mesh.clone()),
-                        MeshMaterial3d(slime.back_material.clone()),
-                        RenderLayers::layer(BACK_FACE_LAYER),
-                    ));
-                    parent.spawn((Mesh3d(mesh), MeshMaterial3d(material)));
-                }
-            });
-        } else {
-            commands.entity(body_entity).with_children(|parent| {
-                for (mesh, material) in render_meshes.into_iter().zip(materials) {
-                    parent.spawn((Mesh3d(mesh), MeshMaterial3d(material)));
-                }
-            });
-        }
+        commands.entity(body_entity).with_children(|parent| {
+            for (mesh, material) in render_meshes.into_iter().zip(materials) {
+                parent.spawn((Mesh3d(mesh), MeshMaterial3d(material)));
+            }
+        });
     }
 }
 
@@ -532,6 +496,48 @@ fn orbit_camera(
     for (mut transform, mut orbit) in &mut cameras {
         orbit.drag(mouse_motion.delta * Vec2{x: 1.0, y: -1.0});
         *transform = orbit.transform();
+    }
+}
+
+#[cfg(test)]
+mod script_asset_tests {
+    use super::*;
+    use bevy::app::TaskPoolPlugin;
+    use bevy::asset::AssetApp;
+
+    #[test]
+    fn script_can_request_a_model_in_a_parent_directory() {
+        let runtime = ScriptRuntime::new(
+            r#"function _init() game.add_entity("../models/wall.glb", 0, 0) end"#,
+            "test.lua",
+        )
+        .unwrap();
+        runtime.initialize().unwrap();
+
+        let mut app = App::new();
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            script_asset_plugin(Path::new("assets/scripts")),
+        ))
+        .init_asset::<Gltf>()
+        .init_resource::<GameBodies>()
+        .init_resource::<BodyAssets>()
+        .init_resource::<CameraView>()
+        .init_resource::<Physics>()
+        .insert_non_send_resource(runtime)
+        .add_systems(Update, apply_script_commands);
+        app.update();
+
+        let handle = &app.world().resource::<BodyAssets>().handles[0];
+        assert_ne!(*handle, Handle::<Gltf>::default());
+        assert_eq!(
+            app.world()
+                .resource::<AssetServer>()
+                .get_path(handle.id())
+                .unwrap()
+                .path(),
+            Path::new("../models/wall.glb")
+        );
     }
 }
 

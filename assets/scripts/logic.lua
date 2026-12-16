@@ -17,23 +17,25 @@ SIZE = 10
 function _init()
     game.params.cell_stiffness = 0.1
     game.params.deformation_damping = 20
+    game.params.anchor_frequency = 2
+    game.params.anchor_damping = 0.5
     for i = 1, SIZE-2 do
       if i%1==0 then
         -- `game` is a global game object added to the scope by Rust.
         -- `add_entity` places the specified asset at the given x/y coordinates.
-        game.add_entity("tree", i, 0, 1.5)
-        game.add_entity("tree", i, SIZE-1)
-        game.add_entity("tree", 0, i)
-        game.add_entity("tree", SIZE-1, i)
+        game.add_entity("../models/wall.glb", i, 0, 1.5)
+        game.add_entity("../models/wall.glb", i, SIZE-1)
+        game.add_entity("../models/tree.glb", 0, i)
+        game.add_entity("../models/tree.glb", SIZE-1, i)
       end
     end
     for i = 3, SIZE-2 do
-        game.add_entity(i%2==0 and "pumpkin" or "beholder", i, i, 1.2)
+        game.add_entity(i%3==0 and "../models/pumpkin.glb" or i%3==1 and "../models/beholder.glb" or "../models/tree.glb", i, i, 1.2)
     end
-    game.add_entity("tree", 5, 3)
+    game.add_entity("../models/tree.glb", 5, 3)
     -- `add_entity` returns a handle to the object,
     -- which can be later used to move it or remove it.
-    player.entity = game.add_entity("squish1", player.x, player.y, 1.5)
+    player.entity = game.add_entity("../models/hippo.glb", player.x, player.y, 1.5)
     -- The area we want to make visible. Due to the aspect ratio of the window,
     -- we will end up seeing more. But this area is guaranteed to be visible.
     game.set_camera_view(0, 0, 10, 10)
