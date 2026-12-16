@@ -67,6 +67,10 @@ pub enum GameCommand {
         handle: u64,
         degrees: f32,
     },
+    SetScale {
+        handle: u64,
+        scale: f32,
+    },
     RemoveEntity {
         handle: u64,
     },
@@ -102,12 +106,7 @@ impl ScriptRuntime {
             "add_entity",
             lua.create_function(
                 move |lua, (asset_name, x, y, scale): (String, f64, f64, Option<f64>)| {
-                    let scale = scale.unwrap_or(1.0);
-                    if !(scale.is_finite() && scale > 0.0) {
-                        return Err(mlua::Error::RuntimeError(format!(
-                            "add_entity scale must be a positive number, got {scale}"
-                        )));
-                    }
+                    let scale = validate_scale(scale.unwrap_or(1.0), "add_entity")?;
                     let handle = {
                         let mut bridge = add_bridge.borrow_mut();
                         let handle = bridge.next_handle;
@@ -120,7 +119,7 @@ impl ScriptRuntime {
                             asset_name,
                             x: x as f32,
                             y: y as f32,
-                            scale: scale as f32,
+                            scale,
                         });
                         handle
                     };
@@ -317,6 +316,16 @@ fn number_from_value(value: Value, name: &str) -> mlua::Result<f32> {
     })
 }
 
+fn validate_scale(scale: f64, method: &str) -> mlua::Result<f32> {
+    let narrowed = scale as f32;
+    if !scale.is_finite() || !narrowed.is_finite() || narrowed <= 0.0 {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{method} scale must be a positive finite number representable as f32, got {scale}"
+        )));
+    }
+    Ok(narrowed)
+}
+
 fn make_entity_handle(
     lua: &Lua,
     bridge: Rc<RefCell<GameBridge>>,
@@ -348,6 +357,19 @@ fn make_entity_handle(
                     handle,
                     degrees: degrees as f32,
                 });
+            Ok(())
+        })?,
+    )?;
+
+    let scale_bridge = Rc::clone(&bridge);
+    entity.set(
+        "set_scale",
+        lua.create_function(move |_, scale: f64| {
+            let scale = validate_scale(scale, "set_scale")?;
+            scale_bridge
+                .borrow_mut()
+                .commands
+                .push(GameCommand::SetScale { handle, scale });
             Ok(())
         })?,
     )?;
@@ -650,6 +672,43 @@ mod tests {
             })
             .collect();
         assert_eq!(scales, [1.0, 2.5]);
+    }
+
+    #[test]
+    fn entity_handle_sets_an_absolute_scale() {
+        let runtime = ScriptRuntime::new(
+            r#"
+                function _init()
+                    local entity = game.add_entity("model.glb", 1, 2, 1.5)
+                    entity.set_scale(2.5)
+                end
+            "#,
+            "test.lua",
+        )
+        .unwrap();
+        runtime.initialize().unwrap();
+        assert!(matches!(
+            runtime.bridge.borrow().commands.as_slice(),
+            [
+                GameCommand::AddEntity { scale: 1.5, .. },
+                GameCommand::SetScale {
+                    handle: 0,
+                    scale: 2.5
+                }
+            ]
+        ));
+    }
+
+    #[test]
+    fn entity_handle_rejects_invalid_scales() {
+        for value in ["0", "-1", "math.huge", "0/0", "1e100", "1e-100"] {
+            let source = format!(
+                "function _init() local entity = game.add_entity('model.glb', 0, 0) entity.set_scale({value}) end"
+            );
+            let runtime = ScriptRuntime::new(&source, "test.lua").unwrap();
+            assert!(runtime.initialize().is_err(), "accepted scale {value}");
+            assert_eq!(runtime.bridge.borrow().commands.len(), 1);
+        }
     }
 
     #[test]

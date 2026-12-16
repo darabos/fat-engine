@@ -73,7 +73,7 @@ pub struct SkinBinding {
 }
 
 /// Everything about a body that depends only on its mesh. Shared by all instances of an asset.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Shape {
     /// Edge length of a cell.
     pub h: f32,
@@ -94,6 +94,18 @@ pub struct Shape {
     pub node_colliders: usize,
 }
 
+pub(super) fn valid_cell_size(h: f32) -> bool {
+    let mass = h * h * h;
+    let inv_volume = 1.0 / (4.0 * h).powi(3);
+    h.is_finite()
+        && h > 0.0
+        && mass.is_finite()
+        && mass > 0.0
+        && (1.0 / mass).is_finite()
+        && inv_volume.is_finite()
+        && inv_volume > 0.0
+}
+
 impl Shape {
     pub fn build(
         vertices: &[Vec3],
@@ -101,7 +113,10 @@ impl Shape {
         triangles: &[[u32; 3]],
         params: &LatticeParams,
     ) -> Option<Shape> {
-        if vertices.is_empty() || triangles.is_empty() {
+        if vertices.is_empty()
+            || triangles.is_empty()
+            || vertices.iter().any(|vertex| !vertex.is_finite())
+        {
             return None;
         }
         let vertices: Vec<Vec3A> = vertices.iter().map(|&v| v.into()).collect();
@@ -111,7 +126,7 @@ impl Shape {
             hi = hi.max(v);
         }
         let h = (hi - lo).max_element() / params.cells_across;
-        if !(h > 0.0) {
+        if !valid_cell_size(h) {
             return None;
         }
         // One cell of padding all around, so every vertex and every node sphere has room.

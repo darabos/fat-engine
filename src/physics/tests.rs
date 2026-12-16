@@ -120,6 +120,84 @@ fn the_skin_matches_the_mesh_at_rest() {
 }
 
 #[test]
+fn rescaling_updates_skin_and_colliders_without_resetting_motion_or_shared_shapes() {
+    let mut physics = Physics::default();
+    let part = cube();
+    let vertices = part.positions.clone();
+    let shape = prepare_soft_body_shape(&[cube()]).unwrap();
+    let position = Vec3::new(2.0, 3.0, -1.0);
+    let rotation = Quat::from_rotation_y(0.7);
+    let body =
+        spawn_soft_body_from_shape(&mut physics, &shape, vec![part], position, rotation).unwrap();
+    let other =
+        spawn_soft_body_from_shape(&mut physics, &shape, vec![cube()], Vec3::ZERO, rotation)
+            .unwrap();
+    physics
+        .0
+        .apply_impulse(body.handle, Vec3::new(1.0, 2.0, 3.0));
+    let velocities = physics.0.node_velocities(body.handle).to_vec();
+    let colliders = physics.0.colliders(body.handle);
+    let other_positions = physics.0.node_positions(other.handle).to_vec();
+    let old_version = physics.0.version(body.handle);
+    let old_h = shape.0.h;
+
+    physics.0.rescale(body.handle, 2.0).unwrap();
+
+    assert!(physics.0.version(body.handle) > old_version);
+    assert_eq!(physics.0.node_velocities(body.handle), velocities);
+    assert_eq!(physics.0.node_positions(other.handle), other_positions);
+    assert_eq!(shape.0.h, old_h);
+    for ((before, old_radius), (after, new_radius)) in
+        colliders.iter().zip(physics.0.colliders(body.handle))
+    {
+        let expected = Vec3A::from(position) + (*before - Vec3A::from(position)) * 2.0;
+        assert!(after.distance(expected) < 1e-4);
+        assert!((new_radius - old_radius * 2.0).abs() < 1e-5);
+    }
+    let mut scratch = SkinScratch::default();
+    physics
+        .0
+        .write_skin(body.handle, 1.0, &mut scratch, |i, p, _| {
+            assert!(p.distance(position + rotation * (vertices[i] * 2.0)) < 1e-4);
+        });
+    let handles = [body.handle, other.handle];
+    simulate(&mut physics, &[body, other], 10);
+    for body in handles {
+        assert!(physics.0.node_positions(body).iter().all(|p| p.is_finite()));
+    }
+}
+
+#[test]
+fn rescaling_wakes_a_sleeping_body() {
+    let mut physics = Physics::default();
+    let body = spawn_soft_body(&mut physics, vec![cube()], Vec3::ZERO, Quat::IDENTITY).unwrap();
+    simulate(&mut physics, std::slice::from_ref(&body), 100);
+    assert!(physics.0.is_sleeping(body.handle));
+    physics.0.rescale(body.handle, 0.5).unwrap();
+    assert!(!physics.0.is_sleeping(body.handle));
+}
+
+#[test]
+fn rescaling_rejects_numeric_overflow_without_changing_the_body() {
+    let mut physics = Physics::default();
+    let body = spawn_soft_body(&mut physics, vec![cube()], Vec3::ZERO, Quat::IDENTITY).unwrap();
+    let positions = physics.0.node_positions(body.handle).to_vec();
+    let h = physics.0.shape(body.handle).unwrap().h;
+    for factor in [f32::MAX, f32::MIN_POSITIVE] {
+        assert!(physics.0.rescale(body.handle, factor).is_err());
+        assert_eq!(physics.0.node_positions(body.handle), positions);
+        assert_eq!(physics.0.shape(body.handle).unwrap().h, h);
+    }
+    for scale in [1e30, 1e-30] {
+        let mut part = cube();
+        for position in &mut part.positions {
+            *position *= scale;
+        }
+        assert!(prepare_soft_body_shape(&[part]).is_none());
+    }
+}
+
+#[test]
 fn collision_spheres_hug_the_mesh() {
     let shape = prepare_soft_body_shape(&[cube()]).unwrap();
     let mut physics = Physics::default();

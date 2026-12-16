@@ -8,7 +8,7 @@
 //! Positions of all bodies live in shared arrays so contacts can address any node directly.
 //! Work that stays inside one body, or one pair of bodies, runs in parallel.
 
-use super::lattice::{ColliderDef, SIGNS, Shape, trilinear};
+use super::lattice::{ColliderDef, SIGNS, Shape, trilinear, valid_cell_size};
 use bevy::math::{IVec3, Mat3A, Quat, Vec3, Vec3A};
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -347,6 +347,67 @@ impl SoftWorld {
             body.target_rot = rotation;
             self.wake_island(handle.index as usize);
         }
+    }
+
+    /// Scales the shape and current deformation about the body's fitted origin.
+    pub fn rescale(&mut self, handle: BodyHandle, factor: f32) -> Result<(), &'static str> {
+        if !factor.is_finite() || factor <= 0.0 {
+            return Err("invalid scale factor");
+        }
+        let body = self.get(handle).ok_or("unknown body handle")?;
+        let range = body.range();
+        let center = self.x[range.clone()].iter().copied().sum::<Vec3A>() / range.len() as f32;
+        let origin = center - body.fit_rot * body.shape.rest_center;
+        let h = body.shape.h * factor;
+        let node_mass = h * h * h;
+        if !valid_cell_size(h)
+            || !(body.size * factor).is_finite()
+            || !(body.shape.rest_center * factor).is_finite()
+            || !(body.shape.max_radius * factor).is_finite()
+            || body
+                .shape
+                .rest
+                .iter()
+                .any(|rest| !(*rest * factor).is_finite())
+            || body
+                .shape
+                .colliders
+                .iter()
+                .any(|collider| !(collider.radius * factor).is_finite())
+            || [&self.x, &self.x_substep, &self.x_render]
+                .iter()
+                .any(|array| {
+                    array[range.clone()]
+                        .iter()
+                        .any(|position| !(origin + (*position - origin) * factor).is_finite())
+                })
+        {
+            return Err("scaled body is outside the supported numeric range");
+        }
+        self.wake_island(handle.index as usize);
+        let body = self.get_mut(handle).unwrap();
+        let shape = Arc::make_mut(&mut body.shape);
+        let old_center = shape.rest_center;
+        shape.h = h;
+        shape.rest_center *= factor;
+        shape.max_radius *= factor;
+        for rest in &mut shape.rest {
+            *rest *= factor;
+        }
+        for collider in &mut shape.colliders {
+            collider.radius *= factor;
+        }
+        body.size *= factor;
+        body.node_mass = node_mass;
+        // A shifted rest center must not appear as target movement to the damping solver.
+        body.target_center_prev += body.target_rot * (shape.rest_center - old_center);
+        body.version += 1;
+        for array in [&mut self.x, &mut self.x_substep, &mut self.x_render] {
+            for position in &mut array[range.clone()] {
+                *position = origin + (*position - origin) * factor;
+            }
+        }
+        Ok(())
     }
 
     /// Wakes a body, and every body that fell asleep touching it.

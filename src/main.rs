@@ -238,6 +238,32 @@ fn apply_script_commands(
                     warn!("Lua attempted to rotate unknown entity handle {handle}");
                 }
             }
+            GameCommand::SetScale { handle, scale } => {
+                if let Some(body) = bodies
+                    .0
+                    .iter_mut()
+                    .find(|body| body.handle == handle && body.active)
+                {
+                    if body.scale == scale {
+                        continue;
+                    }
+                    if let Some((_, _, soft_body)) =
+                        entities.iter().find(|(_, frame, _)| frame.handle == handle)
+                    {
+                        let factor = scale / body.scale;
+                        if let Err(error) = physics.0.rescale(soft_body.handle, factor) {
+                            warn!(
+                                "cannot scale entity {handle} from {} to {scale}: {error}",
+                                body.scale
+                            );
+                            continue;
+                        }
+                    }
+                    body.scale = scale;
+                } else {
+                    warn!("Lua attempted to scale unknown or removed entity handle {handle}");
+                }
+            }
             GameCommand::RemoveEntity { handle } => {
                 let Some(body) = bodies.0.iter_mut().find(|body| body.handle == handle) else {
                     warn!("Lua attempted to remove unknown entity handle {handle}");
@@ -537,6 +563,92 @@ mod script_asset_tests {
                 .unwrap()
                 .path(),
             Path::new("../models/wall.glb")
+        );
+    }
+
+    #[test]
+    fn script_scale_changes_work_before_and_after_body_creation() {
+        let runtime = ScriptRuntime::new(
+            r#"
+                function _init()
+                    entity = game.add_entity("model.glb", 1, 2)
+                    entity.set_scale(1.5)
+                end
+                function _update()
+                    if game.btnp("up") then entity.set_scale(3) end
+                    if game.btnp("down") then entity.set_scale(0.75) end
+                    if game.btnp("right") then entity.set_scale(1e30) end
+                end
+            "#,
+            "test.lua",
+        )
+        .unwrap();
+        runtime.initialize().unwrap();
+        let mut app = App::new();
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            script_asset_plugin(Path::new("assets/scripts")),
+        ))
+        .init_asset::<Gltf>()
+        .init_resource::<GameBodies>()
+        .init_resource::<BodyAssets>()
+        .init_resource::<CameraView>()
+        .init_resource::<Physics>()
+        .insert_non_send_resource(runtime)
+        .add_systems(Update, (apply_script_commands, sync_logic_frames).chain());
+        app.update();
+        assert_eq!(app.world().resource::<GameBodies>().0[0].scale, 1.5);
+
+        let mesh = Mesh::from(Cuboid::default());
+        let part = SkinPart {
+            mesh: Handle::default(),
+            positions: extract_positions(&mesh)
+                .unwrap()
+                .into_iter()
+                .map(|p| p * 1.5)
+                .collect(),
+            normals: extract_normals(&mesh).unwrap(),
+            indices: extract_indices(&mesh).unwrap(),
+        };
+        let shape = prepare_soft_body_shape(std::slice::from_ref(&part)).unwrap();
+        let body = spawn_soft_body_from_shape(
+            &mut app.world_mut().resource_mut::<Physics>(),
+            &shape,
+            vec![part],
+            Vec3::new(1.0, 0.0, 2.0),
+            Quat::IDENTITY,
+        )
+        .unwrap();
+        let handle = body.handle;
+        app.world_mut().spawn((LogicFrame { handle: 0 }, body));
+
+        app.world_mut()
+            .non_send_resource_mut::<ScriptRuntime>()
+            .update(&["up"])
+            .unwrap();
+        app.update();
+        let physics = app.world().resource::<Physics>();
+        assert_eq!(physics.0.body_count(), 1);
+        assert!((physics.0.shape(handle).unwrap().h - shape.0.h * 2.0).abs() < 1e-6);
+
+        app.world_mut()
+            .non_send_resource_mut::<ScriptRuntime>()
+            .update(&["down"])
+            .unwrap();
+        app.update();
+        let physics = app.world().resource::<Physics>();
+        assert_eq!(physics.0.body_count(), 1);
+        assert!((physics.0.shape(handle).unwrap().h - shape.0.h * 0.5).abs() < 1e-6);
+
+        app.world_mut()
+            .non_send_resource_mut::<ScriptRuntime>()
+            .update(&["right"])
+            .unwrap();
+        app.update();
+        assert_eq!(app.world().resource::<GameBodies>().0[0].scale, 0.75);
+        assert!(
+            (app.world().resource::<Physics>().0.shape(handle).unwrap().h - shape.0.h * 0.5).abs()
+                < 1e-6
         );
     }
 }
