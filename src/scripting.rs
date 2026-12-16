@@ -369,6 +369,195 @@ fn make_entity_handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    fn sokoban_runtime() -> (ScriptRuntime, Vec<GameCommand>) {
+        let source = include_str!("../assets/scripts/sokoban.lua");
+        let mut runtime = ScriptRuntime::new(source, "sokoban.lua").expect("Sokoban parses");
+        runtime.initialize().expect("Sokoban initializes");
+        let commands = runtime.drain_commands();
+        (runtime, commands)
+    }
+
+    #[test]
+    fn sokoban_spawns_the_map_and_blocks_invalid_pushes() {
+        let (mut runtime, commands) = sokoban_runtime();
+        let mut boxes = HashMap::new();
+        let mut targets = HashSet::new();
+        let mut player = None;
+        let mut walls = 0;
+        assert!(commands.contains(&GameCommand::SetCameraView {
+            x: -0.5,
+            y: -0.5,
+            width: 8.0,
+            height: 9.0,
+        }));
+        for command in commands {
+            if let GameCommand::AddEntity {
+                handle,
+                asset_name,
+                x,
+                y,
+                ..
+            } = command
+            {
+                match asset_name.as_str() {
+                    "../models/pumpkin.glb" => {
+                        boxes.insert(handle, (x as i32, y as i32));
+                    }
+                    "../models/beholder.glb" => {
+                        targets.insert((x as i32, y as i32));
+                    }
+                    "../models/frog.glb" => player = Some((handle, x, y)),
+                    "../models/wall.glb" => walls += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(walls, 35);
+        assert_eq!(boxes.len(), 7);
+        assert_eq!(targets.len(), 7);
+        assert!(boxes.values().any(|position| *position == (3, 6)));
+        assert!(targets.contains(&(3, 6)));
+        let (player, x, y) = player.expect("player was spawned");
+        assert_eq!((x, y), (2.0, 2.0));
+        let first_box = *boxes
+            .iter()
+            .find(|(_, position)| **position == (3, 2))
+            .unwrap()
+            .0;
+
+        runtime.update(&["up"]).unwrap();
+        assert!(runtime.drain_commands().contains(&GameCommand::MoveTo {
+            handle: player,
+            x: 2.0,
+            y: 2.0,
+        }));
+        runtime.update(&["right"]).unwrap();
+        assert!(runtime.drain_commands().contains(&GameCommand::MoveTo {
+            handle: first_box,
+            x: 3.1,
+            y: 2.0,
+        }));
+        runtime.update(&[]).unwrap();
+        assert!(runtime.drain_commands().contains(&GameCommand::MoveTo {
+            handle: first_box,
+            x: 3.19,
+            y: 2.0,
+        }));
+
+        let mut previous_position = (0.0, 0.0);
+        let mut previous_box_x = 0.0;
+        for direction in ["up", "right"] {
+            runtime.update(&[direction]).unwrap();
+            for command in runtime.drain_commands() {
+                if let GameCommand::MoveTo { handle, x, y } = command {
+                    if handle == player {
+                        previous_position = (x, y);
+                    }
+                    if handle == first_box {
+                        previous_box_x = x;
+                    }
+                }
+            }
+        }
+        runtime.update(&["down"]).unwrap();
+        let commands = runtime.drain_commands();
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                GameCommand::MoveTo { handle, x, y }
+                    if *handle == first_box
+                        && (*x - (previous_box_x * 0.9 + 4.0 * 0.1)).abs() < 0.00001
+                        && *y == 2.0
+            )),
+            "a box cannot be pushed into another box"
+        );
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                GameCommand::MoveTo { handle, x, y }
+                    if *handle == player
+                        && (*x - (previous_position.0 * 0.9 + 4.0 * 0.1)).abs() < 0.00001
+                        && (*y - (previous_position.1 * 0.9 + 1.0 * 0.1)).abs() < 0.00001
+            )),
+            "the player stays behind the blocked box"
+        );
+
+        let (mut runtime, _) = sokoban_runtime();
+        let mut previous_box_x = 0.0;
+        for _ in 0..2 {
+            runtime.update(&["right"]).unwrap();
+            for command in runtime.drain_commands() {
+                if let GameCommand::MoveTo { handle, x, .. } = command {
+                    if handle == first_box {
+                        previous_box_x = x;
+                    }
+                }
+            }
+        }
+        runtime.update(&["right"]).unwrap();
+        assert!(
+            runtime.drain_commands().iter().any(|command| matches!(
+                command,
+                GameCommand::MoveTo { handle, x, y }
+                    if *handle == first_box
+                        && (*x - (previous_box_x * 0.9 + 5.0 * 0.1)).abs() < 0.00001
+                        && *y == 2.0
+            )),
+            "a box cannot be pushed into a wall"
+        );
+    }
+
+    #[test]
+    fn sokoban_map_can_be_solved_by_pushing_boxes_onto_targets() {
+        let (mut runtime, commands) = sokoban_runtime();
+        let mut boxes = HashMap::new();
+        let mut targets = HashSet::new();
+        for command in commands {
+            if let GameCommand::AddEntity {
+                handle,
+                asset_name,
+                x,
+                y,
+                ..
+            } = command
+            {
+                match asset_name.as_str() {
+                    "../models/pumpkin.glb" => {
+                        boxes.insert(handle, (x as i32, y as i32));
+                    }
+                    "../models/beholder.glb" => {
+                        targets.insert((x as i32, y as i32));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for step in "rurrddddldruuuulllrdrdrddlldlluudr".chars() {
+            let direction = match step {
+                'u' => "up",
+                'd' => "down",
+                'l' => "left",
+                'r' => "right",
+                _ => unreachable!(),
+            };
+            runtime.update(&[direction]).unwrap();
+            runtime.drain_commands();
+        }
+        for _ in 0..180 {
+            runtime.update(&[]).unwrap();
+            for command in runtime.drain_commands() {
+                if let GameCommand::MoveTo { handle, x, y } = command {
+                    if let Some(position) = boxes.get_mut(&handle) {
+                        *position = (x.round() as i32, y.round() as i32);
+                    }
+                }
+            }
+        }
+        assert_eq!(boxes.len(), targets.len());
+        assert_eq!(boxes.into_values().collect::<HashSet<_>>(), targets);
+    }
 
     #[test]
     fn logic_lua_initializes_entities_and_uses_pressed_buttons() {
