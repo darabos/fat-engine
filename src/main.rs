@@ -9,7 +9,7 @@ use fat_engine::physics::{
     Physics, SkinPart, SoftBody, SoftBodyPlugin, SoftBodyShape, prepare_soft_body_shape,
     spawn_soft_body_from_shape,
 };
-use fat_engine::scripting::{GameCommand, ScriptRuntime};
+use fat_engine::scripting::{GameCommand, SCRIPT_BUTTONS, ScriptRuntime};
 use fat_engine::sound::ContactSoundPlugin;
 use std::collections::HashMap;
 use std::env;
@@ -166,19 +166,10 @@ fn run_script_init(runtime: NonSendMut<ScriptRuntime>) {
 }
 
 fn run_script_update(keyboard: Res<ButtonInput<KeyCode>>, mut runtime: NonSendMut<ScriptRuntime>) {
-    let mut just_pressed = Vec::new();
-    if keyboard.just_pressed(KeyCode::ArrowUp) {
-        just_pressed.push("up");
-    }
-    if keyboard.just_pressed(KeyCode::ArrowDown) {
-        just_pressed.push("down");
-    }
-    if keyboard.just_pressed(KeyCode::ArrowLeft) {
-        just_pressed.push("left");
-    }
-    if keyboard.just_pressed(KeyCode::ArrowRight) {
-        just_pressed.push("right");
-    }
+    let just_pressed: Vec<&str> = SCRIPT_BUTTONS
+        .iter()
+        .filter_map(|(name, key)| keyboard.just_pressed(*key).then_some(*name))
+        .collect();
     runtime
         .update(&just_pressed)
         .expect("Lua _update hook failed");
@@ -522,6 +513,184 @@ fn orbit_camera(
     for (mut transform, mut orbit) in &mut cameras {
         orbit.drag(mouse_motion.delta * Vec2{x: 1.0, y: -1.0});
         *transform = orbit.transform();
+    }
+}
+
+#[cfg(test)]
+mod script_input_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn lua_receives_all_supported_keys_only_on_the_press_frame() {
+        let runtime = ScriptRuntime::new(
+            r#"
+                function _update()
+                    local keys = { "up", "down", "left", "right", "space", "enter" }
+                    for code = string.byte("0"), string.byte("9") do
+                        table.insert(keys, string.char(code))
+                    end
+                    for code = string.byte("A"), string.byte("Z") do
+                        table.insert(keys, string.char(code))
+                    end
+                    for _, key in ipairs(keys) do
+                        if game.btnp(key) then game.add_entity(key, 0, 0) end
+                    end
+                end
+            "#,
+            "test.lua",
+        )
+        .unwrap();
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .insert_non_send_resource(runtime)
+            .add_systems(Update, run_script_update);
+        app.update();
+        assert!(
+            app.world_mut()
+                .non_send_resource_mut::<ScriptRuntime>()
+                .drain_commands()
+                .is_empty()
+        );
+
+        let keys = [
+            KeyCode::ArrowUp,
+            KeyCode::ArrowDown,
+            KeyCode::ArrowLeft,
+            KeyCode::ArrowRight,
+            KeyCode::Space,
+            KeyCode::Enter,
+            KeyCode::Digit0,
+            KeyCode::Digit1,
+            KeyCode::Digit2,
+            KeyCode::Digit3,
+            KeyCode::Digit4,
+            KeyCode::Digit5,
+            KeyCode::Digit6,
+            KeyCode::Digit7,
+            KeyCode::Digit8,
+            KeyCode::Digit9,
+            KeyCode::KeyA,
+            KeyCode::KeyB,
+            KeyCode::KeyC,
+            KeyCode::KeyD,
+            KeyCode::KeyE,
+            KeyCode::KeyF,
+            KeyCode::KeyG,
+            KeyCode::KeyH,
+            KeyCode::KeyI,
+            KeyCode::KeyJ,
+            KeyCode::KeyK,
+            KeyCode::KeyL,
+            KeyCode::KeyM,
+            KeyCode::KeyN,
+            KeyCode::KeyO,
+            KeyCode::KeyP,
+            KeyCode::KeyQ,
+            KeyCode::KeyR,
+            KeyCode::KeyS,
+            KeyCode::KeyT,
+            KeyCode::KeyU,
+            KeyCode::KeyV,
+            KeyCode::KeyW,
+            KeyCode::KeyX,
+            KeyCode::KeyY,
+            KeyCode::KeyZ,
+        ];
+        for key in keys {
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(key);
+        }
+        app.update();
+        let names: HashSet<_> = app
+            .world_mut()
+            .non_send_resource_mut::<ScriptRuntime>()
+            .drain_commands()
+            .into_iter()
+            .filter_map(|command| match command {
+                GameCommand::AddEntity { asset_name, .. } => Some(asset_name),
+                _ => None,
+            })
+            .collect();
+        let expected: HashSet<_> = ('0'..='9')
+            .chain('A'..='Z')
+            .map(|c| c.to_string())
+            .chain(["up", "down", "left", "right", "space", "enter"].map(str::to_owned))
+            .collect();
+        assert_eq!(names, expected);
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+        app.update();
+        assert!(
+            app.world_mut()
+                .non_send_resource_mut::<ScriptRuntime>()
+                .drain_commands()
+                .is_empty()
+        );
+
+        let numpad = [
+            KeyCode::Numpad0,
+            KeyCode::Numpad1,
+            KeyCode::Numpad2,
+            KeyCode::Numpad3,
+            KeyCode::Numpad4,
+            KeyCode::Numpad5,
+            KeyCode::Numpad6,
+            KeyCode::Numpad7,
+            KeyCode::Numpad8,
+            KeyCode::Numpad9,
+            KeyCode::NumpadEnter,
+        ];
+        let input = &mut app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        input.reset_all();
+        for key in numpad {
+            input.press(key);
+        }
+        app.update();
+        let names: HashSet<_> = app
+            .world_mut()
+            .non_send_resource_mut::<ScriptRuntime>()
+            .drain_commands()
+            .into_iter()
+            .filter_map(|command| match command {
+                GameCommand::AddEntity { asset_name, .. } => Some(asset_name),
+                _ => None,
+            })
+            .collect();
+        let expected: HashSet<_> = ('0'..='9')
+            .map(|c| c.to_string())
+            .chain(std::iter::once("enter".to_owned()))
+            .collect();
+        assert_eq!(names, expected);
+
+        let main_names = ["up", "down", "left", "right", "space", "enter"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain(('0'..='9').chain('A'..='Z').map(|c| c.to_string()));
+        let numpad_names = ('0'..='9')
+            .map(|c| c.to_string())
+            .chain(std::iter::once("enter".to_owned()));
+        for (key, expected) in keys
+            .into_iter()
+            .zip(main_names)
+            .chain(numpad.into_iter().zip(numpad_names))
+        {
+            let input = &mut app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            input.reset_all();
+            input.press(key);
+            app.update();
+            let commands = app
+                .world_mut()
+                .non_send_resource_mut::<ScriptRuntime>()
+                .drain_commands();
+            assert!(
+                matches!(commands.as_slice(), [GameCommand::AddEntity { asset_name, .. }] if asset_name == &expected),
+                "incorrect mapping for {key:?}: {commands:?}"
+            );
+        }
     }
 }
 
