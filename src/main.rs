@@ -51,6 +51,9 @@ struct LogicFrame {
     handle: u64,
 }
 
+#[derive(Component)]
+struct GroundPlane;
+
 fn main() {
     let mut args = env::args_os().skip(1);
     let script_path = args
@@ -86,6 +89,7 @@ fn main() {
             (
                 run_script_update,
                 apply_script_commands,
+                sync_ground_plane,
                 spawn_loaded_bodies,
                 sync_logic_frames,
                 update_camera_view,
@@ -149,7 +153,7 @@ fn setup(
             shadows_enabled: true,
             ..default()
         },
-        Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -0.8, -0.5, 0.0)),
+        Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, 0.8, 2.5, 0.0)),
     ));
     commands.spawn((
         Mesh3d(meshes.add(Plane3d::default().mesh().size(20.0, 20.0))),
@@ -158,7 +162,32 @@ fn setup(
             ..default()
         })),
         Transform::from_xyz(4.0, 0.0, 4.0),
+        Visibility::Hidden,
+        GroundPlane,
     ));
+}
+
+fn sync_ground_plane(
+    physics: Res<Physics>,
+    mut planes: Query<(&mut Transform, &mut Visibility), With<GroundPlane>>,
+) {
+    for (mut transform, mut visibility) in &mut planes {
+        match physics.0.params.ground {
+            Some(height) => {
+                if transform.translation.y != height {
+                    transform.translation.y = height;
+                }
+                if *visibility != Visibility::Visible {
+                    *visibility = Visibility::Visible;
+                }
+            }
+            None => {
+                if *visibility != Visibility::Hidden {
+                    *visibility = Visibility::Hidden;
+                }
+            }
+        }
+    }
 }
 
 fn run_script_init(runtime: NonSendMut<ScriptRuntime>) {
@@ -226,9 +255,19 @@ fn apply_script_commands(
                     warn!("Lua attempted to move unknown entity handle {handle}");
                 }
             }
-            GameCommand::SetRotation { handle, degrees } => {
+            GameCommand::SetRotation {
+                handle,
+                degrees,
+                x_degrees,
+                z_degrees,
+            } => {
                 if let Some(body) = bodies.0.iter_mut().find(|body| body.handle == handle) {
-                    body.rotation = Quat::from_rotation_y(degrees.to_radians());
+                    body.rotation = Quat::from_euler(
+                        EulerRot::YXZ,
+                        degrees.to_radians(),
+                        x_degrees.to_radians(),
+                        z_degrees.to_radians(),
+                    );
                 } else {
                     warn!("Lua attempted to rotate unknown entity handle {handle}");
                 }
@@ -765,6 +804,134 @@ mod script_asset_tests {
     use super::*;
     use bevy::app::TaskPoolPlugin;
     use bevy::asset::AssetApp;
+
+    #[test]
+    fn visible_ground_follows_script_parameter() {
+        let runtime = ScriptRuntime::new(
+            r#"
+                function _init() game.params.ground = -2 end
+                function _update()
+                    if game.btnp("up") then game.params.ground = 3 end
+                    if game.btnp("down") then game.params.ground = nil end
+                    if game.btnp("right") then game.params.ground = 0 end
+                end
+            "#,
+            "test.lua",
+        )
+        .unwrap();
+        let mut app = App::new();
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            script_asset_plugin(Path::new("assets/scripts")),
+        ))
+        .init_asset::<Gltf>()
+        .init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .init_resource::<GameBodies>()
+        .init_resource::<BodyAssets>()
+        .init_resource::<CameraView>()
+        .init_resource::<Physics>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .insert_non_send_resource(runtime)
+        .add_systems(Startup, (setup, run_script_init).chain())
+        .add_systems(
+            Update,
+            (run_script_update, apply_script_commands, sync_ground_plane).chain(),
+        );
+
+        app.update();
+        let plane = app
+            .world_mut()
+            .query_filtered::<Entity, With<GroundPlane>>()
+            .single(app.world())
+            .unwrap();
+        assert_eq!(
+            app.world().get::<Transform>(plane).unwrap().translation.y,
+            -2.0
+        );
+        assert_eq!(
+            *app.world().get::<Visibility>(plane).unwrap(),
+            Visibility::Visible
+        );
+        assert_eq!(app.world().resource::<Physics>().0.params.ground, Some(-2.0));
+
+        for (key, ground) in [
+            (KeyCode::ArrowUp, Some(3.0)),
+            (KeyCode::ArrowDown, None),
+            (KeyCode::ArrowRight, Some(0.0)),
+        ] {
+            let mut input = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            input.clear();
+            input.press(key);
+            app.update();
+            assert_eq!(app.world().resource::<Physics>().0.params.ground, ground);
+            let visibility = app.world().get::<Visibility>(plane).unwrap();
+            if let Some(height) = ground {
+                assert_eq!(*visibility, Visibility::Visible);
+                assert_eq!(
+                    app.world().get::<Transform>(plane).unwrap().translation.y,
+                    height
+                );
+            } else {
+                assert_eq!(*visibility, Visibility::Hidden);
+            }
+        }
+    }
+
+    #[test]
+    fn script_rotation_supports_optional_axes() {
+        let runtime = ScriptRuntime::new(
+            r#"
+                function _init()
+                    entity = game.add_entity("model.glb", 0, 0)
+                    entity.set_rotation(90)
+                end
+                function _update()
+                    if game.btnp("up") then entity.set_rotation(90, 30) end
+                    if game.btnp("down") then entity.set_rotation(90, nil, 45) end
+                    if game.btnp("left") then entity.set_rotation(90, 30, 45) end
+                    if game.btnp("right") then entity.set_rotation(90) end
+                end
+            "#,
+            "test.lua",
+        )
+        .unwrap();
+        runtime.initialize().unwrap();
+        let mut app = App::new();
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            script_asset_plugin(Path::new("assets/scripts")),
+        ))
+        .init_asset::<Gltf>()
+        .init_resource::<GameBodies>()
+        .init_resource::<BodyAssets>()
+        .init_resource::<CameraView>()
+        .init_resource::<Physics>()
+        .insert_non_send_resource(runtime)
+        .add_systems(Update, apply_script_commands);
+
+        app.update();
+        let yaw = Quat::from_rotation_y(90_f32.to_radians());
+        let pitch = Quat::from_rotation_x(30_f32.to_radians());
+        let roll = Quat::from_rotation_z(45_f32.to_radians());
+        let rotation = app.world().resource::<GameBodies>().0[0].rotation;
+        assert!(rotation.dot(yaw).abs() > 0.99999);
+
+        for (button, expected) in [
+            ("up", yaw * pitch),
+            ("down", yaw * roll),
+            ("left", yaw * pitch * roll),
+            ("right", yaw),
+        ] {
+            app.world_mut()
+                .non_send_resource_mut::<ScriptRuntime>()
+                .update(&[button], &[button])
+                .unwrap();
+            app.update();
+            let rotation = app.world().resource::<GameBodies>().0[0].rotation;
+            assert!(rotation.dot(expected).abs() > 0.99999, "{button}");
+        }
+    }
 
     #[test]
     fn script_can_request_a_model_in_a_parent_directory() {

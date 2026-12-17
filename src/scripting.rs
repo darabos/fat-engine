@@ -123,6 +123,8 @@ pub enum GameCommand {
     SetRotation {
         handle: u64,
         degrees: f32,
+        x_degrees: f32,
+        z_degrees: f32,
     },
     SetScale {
         handle: u64,
@@ -422,16 +424,20 @@ fn make_entity_handle(
     let rotation_bridge = Rc::clone(&bridge);
     entity.set(
         "set_rotation",
-        lua.create_function(move |_, degrees: f64| {
-            rotation_bridge
-                .borrow_mut()
-                .commands
-                .push(GameCommand::SetRotation {
-                    handle,
-                    degrees: degrees as f32,
-                });
-            Ok(())
-        })?,
+        lua.create_function(
+            move |_, (degrees, x_degrees, z_degrees): (f64, Option<f64>, Option<f64>)| {
+                rotation_bridge
+                    .borrow_mut()
+                    .commands
+                    .push(GameCommand::SetRotation {
+                        handle,
+                        degrees: degrees as f32,
+                        x_degrees: x_degrees.unwrap_or(0.0) as f32,
+                        z_degrees: z_degrees.unwrap_or(0.0) as f32,
+                    });
+                Ok(())
+            },
+        )?,
     )?;
 
     let scale_bridge = Rc::clone(&bridge);
@@ -707,7 +713,8 @@ mod tests {
             command,
             GameCommand::SetRotation {
                 handle,
-                degrees
+                degrees,
+                ..
             }
             if *handle == player_handle && (*degrees - 9.0).abs() < 0.001
         )));
